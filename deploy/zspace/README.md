@@ -8,7 +8,7 @@
 | 项目文件 | `/nvme17/my/data/appData/hongguo-full/docker-compose.yml` | 极空间「Docker → 项目」以项目名建目录 |
 | 数据 | 项目目录下 `./data`（`/nvme17/my/data/appData/hongguo-full/data`） | tasks.db、settings.json、playback.json、account.key、播放缓存 |
 | 日志 | 项目目录下 `./data/logs/app.log`（`/nvme17/my/data/appData/hongguo-full/data/logs`） | 0.1.1 起持续落盘，单文件 5 MB，保留 `app.log.1`~`app.log.4` |
-| 下载/成片 | `/sata13/my/data/🏛️ 媒体库/📡 红果短剧/整合版` | 宿主机路径 `/tmp/zfsv3/sata13/13914465863/data/...`，极影视自动扫描 |
+| 下载/成片 | `📡 红果短剧`（宿主机 `/tmp/zfsv3/sata13/13914465863/data/🏛️ 媒体库/📡 红果短剧`，容器内 `/downloads`） | 极影视自动扫描 |
 | 截图 | 下载目录下 `screenshots/` | 播放器「高清截图」保存位置 |
 
 ## 部署步骤（极空间客户端 / 网页端）

@@ -13,12 +13,13 @@
 #   3) user 改成 "0:0"：极空间新建的目录属主是 root，按镜像默认的 1000:1000 写 /data 会 EACCES
 #      （hongguo-web 也是这个原因改的 root；只读根文件系统 + cap_drop ALL + no-new-privileges 仍在）
 #   4) 展开 YAML 锚点、行内列表改块列表：避免在极空间网页里粘贴/保存时被改写
-#   5) 下载目录直接指向极影视媒体库里的「📡 红果短剧/整合版」，下载完成即可在极影视里刮削观看
+#   5) 下载目录直接指向极影视媒体库里的「📡 红果短剧」，下载完成即可在极影视里刮削观看
 #   6) 不设置 HONGGUO_TOKEN：0.1.1 起访问令牌可留空，打开网页不再要求输入令牌
 #      （如需重新启用，取消下面 HONGGUO_TOKEN 的注释并填 32~256 位随机串，如 openssl rand -hex 32）
 services:
   hongguo:
     image: hongguo-full:0.1.10
+    container_name: 2_hongguo-drama-full
     platform: linux/amd64
     user: "0:0"
     ports:
@@ -37,7 +38,7 @@ services:
       # 数据目录：tasks.db、settings.json、playback.json、account.key、stream-cache、logs/app.log…
       - "./data:/data"
       # 下载与合并产物：极空间实际宿主机路径（与 hongguo-web 的挂载同一套 /tmp/zfsv3 前缀）
-      - "/tmp/zfsv3/sata13/13914465863/data/🏛️ 媒体库/📡 红果短剧/整合版:/downloads"
+      - "/tmp/zfsv3/sata13/13914465863/data/🏛️ 媒体库/📡 红果短剧:/downloads"
     restart: unless-stopped
     init: true
     read_only: true

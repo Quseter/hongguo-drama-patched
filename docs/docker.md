@@ -166,7 +166,7 @@ docker run --rm -v hongguo-full_hongguo-data:/data -v "$PWD:/backup" alpine \
 | `user` | `1000:1000` | `0:0` | 极空间新建目录属主是 root，`1000:1000` 写 `./data` 会 `EACCES`（同 hongguo-web 的做法） |
 | Caddy | `https` profile | 无 | 极空间 80/443 由系统占用 |
 | yaml 写法 | 锚点 + 行内列表 | 全展开 + 块列表 | 极空间网页粘贴会破坏行内 `[...]` 和锚点 |
-| `/downloads` | `./downloads` | 媒体库里的 `📡 红果短剧/整合版` | 宿主机路径形如 `/tmp/zfsv3/sata13/<uid>/data/...`，与 hongguo-web 挂载同前缀，极影视可自动刮削 |
+| `/downloads` | `./downloads` | 媒体库里的 `📡 红果短剧` | 宿主机路径 `/tmp/zfsv3/sata13/13914465863/data/🏛️ 媒体库/📡 红果短剧`，容器名 `2_hongguo-drama-full`，极影视可自动刮削 |
 
 安全项保持一致：`read_only` 根文件系统、`/tmp` tmpfs 256 MB、`cap_drop: ALL`、`no-new-privileges`、`init`、`stop_grace_period: 45s`。
 
