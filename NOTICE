@@ -2,6 +2,10 @@
 NOTICE —— 来源与修改说明
 =========================
 
+本仓库（hongguo-drama-patched）基于以下上游项目修改而来：
+仓库：https://github.com/jackotom/hongguo-drama
+许可：GNU General Public License v3.0
+
 正式发行：9.4（上一正式版为 9.3）；实际状态与验收边界见 docs/release-9.4.md。
 
 本软件（红果短剧下载器 / hongguo-downloader）是基于他人开源项目的**修改版本**。

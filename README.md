@@ -1,5 +1,7 @@
 # Hongguo Full（统一版）
 
+> **来源声明**：本仓库（`hongguo-drama-patched`）基于 [jackotom/hongguo-drama](https://github.com/jackotom/hongguo-drama) 修改而来，沿用 GNU General Public License v3.0 授权；详细的上游来源与修改说明见 [`NOTICE`](NOTICE)。
+
 一个核心，两个壳：把原 `hongguo-drama` 的桌面业务核心与 `server/` 的容器化后端合成一个项目。
 
 ```
