@@ -20,8 +20,8 @@
 `dist/` 下是一套可直接拷走部署的离线包（`linux/amd64`，约 104 MB）：
 
 ```text
-dist/hongguo-full-0.1.10-linux-amd64.tar.gz          ← docker load 用的镜像包
-dist/hongguo-full-0.1.10-linux-amd64.tar.gz.sha256   ← 校验文件
+dist/hongguo-full-0.1.11-linux-amd64.tar.gz          ← docker load 用的镜像包
+dist/hongguo-full-0.1.11-linux-amd64.tar.gz.sha256   ← 校验文件
 dist/docker-compose.yml                             ← 单文件 Compose：默认值全内联，只认本地镜像，无需源码/Dockerfile/.env
 dist/Caddyfile                                      ← 仅 https profile 需要
 ```
@@ -32,8 +32,8 @@ dist/Caddyfile                                      ← 仅 https profile 需要
 
 ```sh
 cd dist
-sha256sum -c hongguo-full-0.1.10-linux-amd64.tar.gz.sha256   # 确认传输无损
-docker load -i hongguo-full-0.1.10-linux-amd64.tar.gz        # Loaded image: hongguo-full:0.1.10
+sha256sum -c hongguo-full-0.1.11-linux-amd64.tar.gz.sha256   # 确认传输无损
+docker load -i hongguo-full-0.1.11-linux-amd64.tar.gz        # Loaded image: hongguo-full:0.1.11
 docker images hongguo-full
 
 mkdir -p downloads && sudo chown -R 1000:1000 downloads      # 默认下载目录（Linux 上必须可写）
@@ -47,7 +47,7 @@ docker compose ps                                            # 等 hongguo 变�
 
 > **令牌**：默认内联值是占位串 `CHANGE-ME-…`（42 字符，能通过服务端长度校验，仅配合默认的 `127.0.0.1` 监听勉强可用）。改成 `openssl rand -hex 32` 再起；以后要把端口改成 `0.0.0.0:3000:3000` 对外，务必先改令牌。
 >
-> 想用根目录的 `compose.yaml` 也可以：镜像标签相同（`hongguo-full:0.1.10`），`docker compose up -d` 会直接命中刚导入的本地镜像而不重新构建；只是要按下面「快速开始」在根目录准备下载目录与令牌。
+> 想用根目录的 `compose.yaml` 也可以：镜像标签相同（`hongguo-full:0.1.11`），`docker compose up -d` 会直接命中刚导入的本地镜像而不重新构建；只是要按下面「快速开始」在根目录准备下载目录与令牌。
 
 - 归档是标准 `docker save` 布局（`manifest.json` + `repositories` + 6 个 `layer.tar`）：5 层来自 `node:22-bookworm-slim`（`linux/amd64`，digest `sha256:3f85f6ebae3420802287ac84c5d8f12390b5b594d1348c23940151ea59a2e3e6`）+ 1 个应用层（`dist-react`、`server/`、`core/native/`、`axios` 生产依赖、`/usr/local/bin/{ffmpeg,ffprobe,librempeg}`、许可证、`/data` 与 `/downloads`）。
 - 镜像配置与 `Dockerfile` 一致：`USER node`、`WORKDIR /app`、`EXPOSE 3000`、`CMD ["node","server/index.cjs"]`（保留基础镜像 `docker-entrypoint.sh` 入口点）、`HEALTHCHECK` 按 `HONGGUO_ROLE` 判定、环境变量 `NODE_ENV=production / PORT=3000 / HOST=0.0.0.0 / DATA_DIR=/data / DOWNLOAD_DIR=/downloads / NODE_OPTIONS=--disable-warning=ExperimentalWarning`。
@@ -105,7 +105,7 @@ docker compose --profile https up -d
 | 下载目录 | `./downloads` → `/downloads` | `x-hongguo.volumes[1]` | 相对 compose 文件所在目录；Linux 上改成宿主机路径时同样需 `mkdir` + `chown 1000:1000` |
 | 监听地址与端口 | `127.0.0.1:3000:3000` | `services.hongguo.ports` | 容器内固定 3000；对外暴露前先改令牌 |
 | 运行用户 | `"1000:1000"` | `x-hongguo.user` | 容器进程 uid/gid，需对宿主机挂载目录可写 |
-| 镜像标签 | `hongguo-full:0.1.10` | `x-hongguo.image` | 升级时改这里 |
+| 镜像标签 | `hongguo-full:0.1.11` | `x-hongguo.image` | 升级时改这里 |
 | 播放缓存上限 | `1024` MB | `services.hongguo.environment.HONGGUO_STREAM_CACHE_MB` | 在线播放本地准备缓存，最小 32，按 LRU 淘汰，跳过正在播放 |
 | Caddy 域名 / 端口 | `localhost` / `80, 443` | `services.caddy.environment` / `ports` | 仅 `https` profile |
 
@@ -140,7 +140,7 @@ docker run --rm -v hongguo-full_hongguo-data:/data -v "$PWD:/backup" alpine \
 
 - 镜像内置 `HEALTHCHECK`：api 角色请求 `http://127.0.0.1:3000/health`（返回 `{status:"ok", role}`），worker 角色直接通过。`docker inspect --format '{{.State.Health.Status}}' <容器>`。
 - `exec format error`：构建/运行在主机的原生架构上但镜像是 amd64；在 x86_64 机器构建，或用 `docker buildx build --platform linux/amd64` 后推送镜像再拉取（compose 已固定 `platform: linux/amd64`）。
-- `No such image: hongguo-full:0.1.10`（离线版 `pull_policy: never` 直接报错）：还没导入镜像，先 `docker load -i hongguo-full-0.1.10-linux-amd64.tar.gz`，再 `docker images hongguo-full` 确认标签；或把 `x-hongguo.image` 改成实际标签。
+- `No such image: hongguo-full:0.1.11`（离线版 `pull_policy: never` 直接报错）：还没导入镜像，先 `docker load -i hongguo-full-0.1.11-linux-amd64.tar.gz`，再 `docker images hongguo-full` 确认标签；或把 `x-hongguo.image` 改成实际标签。
 - 页面一直要求输入令牌 / 403：compose 里的 `HONGGUO_TOKEN` 与你地址栏 `?token=` 不一致；改完后 `docker compose up -d` 重建容器。
 - `database is locked` / 租约异常：`/data` 放到了网络卷，换回本地卷。
 - 页面能开但下载一直 `pending`：确认 `hongguo-worker`（或 api 角色同时消费）在跑，`docker compose ps` 看 worker 是否 `Up`。
@@ -152,7 +152,7 @@ docker run --rm -v hongguo-full_hongguo-data:/data -v "$PWD:/backup" alpine \
 
 极空间 Docker 网页端没有 Compose CLI，只能「导入镜像 + 新建项目粘贴 yaml」，且有几处硬性限制，因此单独提供 `deploy/zspace/docker-compose.yml`（说明见 `deploy/zspace/README.md`）：
 
-1. 把 `dist/hongguo-full-0.1.10-linux-amd64.tar.gz` 放到 NAS 的 `个人空间/docker compose/`（与已有镜像包同目录）；在 **Docker → 镜像 → 导入** 选中它，镜像列表出现 `hongguo-full` / `0.1.10`。
+1. 把 `dist/hongguo-full-0.1.11-linux-amd64.tar.gz` 放到 NAS 的 `个人空间/docker compose/`（与已有镜像包同目录）；在 **Docker → 镜像 → 导入** 选中它，镜像列表出现 `hongguo-full` / `0.1.11`。
 2. 在 **Docker → 项目 → 新建** 粘贴 `deploy/zspace/docker-compose.yml` 全文（项目名 `hongguo-full`），部署。
 3. 打开 `http://<NAS-IP>:3003/`（极空间版默认不启用访问令牌；如需令牌，取消 compose 中 `HONGGUO_TOKEN` 注释后重新部署，并用 `?token=<HONGGUO_TOKEN>` 首次进入）。
 4. 日志持续写入 `./data/logs/app.log`（5 MB 轮转，保留 4 份），在极空间文件管理或 Docker → 项目 → 日志查看。
@@ -172,6 +172,7 @@ docker run --rm -v hongguo-full_hongguo-data:/data -v "$PWD:/backup" alpine \
 
 ## 验证状态
 
+- 2026-12-24（0.1.11）：播放器控制栏新增「旋转横屏」按钮（`PlayerControls.jsx` 在 `mobile`/触屏设备或已横屏时显示），`Player.jsx` 的 `toggleRotate()` 会请求舞台全屏并优先 `screen.orientation.lock('landscape')`；iOS Safari 等不支持锁定或全屏的浏览器回退为 `fixed` 覆盖层 + `rotate(90deg)` CSS 旋转（横竖屏切换时自动调整，避免双重旋转）。再点一次退出全屏并恢复竖屏；退出全屏/切换页面自动复位；en 与 zh-TW 文案同步；`check-ui-state` 新增旋转按钮回归用例，`npm test` 39 项通过。
 - 2026-12-24（0.1.10）：修复搜索「从欺骗神明开始」Web/极空间只显示 1 部、桌面版显示十几部分季的问题。原因：桌面版优先走官网搜索（依赖 Electron 隐藏窗口由站点 SDK 生成 msToken/a_bogus，能返回每一季作为独立短剧）；Web/Docker 无浏览器环境，`server/search.cjs` 只能走红果 App 搜索，而 App 搜索把同一部多季剧收在「系列剧」卡片（`show_type: 612` 的 `lynx_data.cell_data`）里，旧解析器只取普通 `video_data`，所以只得到 1 部主剧 + 其他不相关结果。修复：`core/native/hongguo-app-search.js` 解析「系列剧 / 其他版本」卡片并带出评分/热度/简介；`server/search.cjs` 新增 `probeSeasons()`，对已识别出的多季剧从已有最大季号继续并发探测后续季（并发 4、最多 40 季、允许短缺口、连续 3 季未命中停止、受搜索 deadline 约束），结果并入第一页。实测「从欺骗神明开始」返回第 1~13 季共 13 部标题匹配 + 「欺骗神明！」等 2 部其他版本，首搜约 6.3s、第二页 0.5s。新增 `server/search.test.cjs`（卡片解析、分季探测、单季剧不发额外请求）；`npm test` 39 项通过。
 - 2026-12-23（0.1.9）：修复「合并后的视频画质比原视频差」。原因：`server/media.cjs` 合并时把 `compatible: true` 写死并固定用 `libx264`，导致即使选择「快速合并 / 智能快速合并」，同编码的 HEVC 分集也会被强制重编码为 H.264；重编码又用 `veryfast + 估计码率（上限 20 Mbps）`，且有音轨被统一重编为 AAC 96k，画质明显下降。修复：合并按任务保存的 `compatible` 执行——`快速 / 智能快速 / 高质量分辨率合并` 对同编码分集走无损 copy（HEVC 仅在封装参数不一致时 remux 成 mpegts），仅 `兼容合并（H.264）` 才转码；转码质量提升为 `CRF 18`（软件编码，去掉固定码率上限）、目标码率估算上调（HEVC 1.8→2.4、H.264 1.25→1.5 倍，上限 40 Mbps）、音频 96k→128k；视频重编码时若音轨本身兼容 AAC 则直接 copy，不再二次转码；兼容合并对话框补充画质说明；新增 `merge-plan`/`merge-runner` 回归测试。`npm test` 37 项通过（新增 HEVC 快速合并 copy、兼容合并转码与音频 copy、码率上调、libx264 CRF 18 参数断言）。
 - 2026-12-23（0.1.8）：修复批量提交下载报「提交下载异常: 请求过大」。原因：`POST /api/rpc/*` 的 JSON 请求体上限 256 KB，而长剧（几十到上百集）一次提交会把完整分集对象（标题/封面/状态/播放地址）都放进 `episodes`，超过上限被 413 拒绝。修复：RPC 请求体上限提高到 16 MB（超限仍返回 413，并排空请求体避免 keep-alive 连接卡住）；前端 `Browse.jsx` / `HongguoDownload.jsx` 提交时只传 `{vid, vid_index, title, cover}` 精简分集；服务端 `hongguo-download-batch` 同步裁剪旧前端发来的完整对象。`npm test` 37 项通过（新增 300 集完整字段批量提交不再 413、17 MB 请求仍 413 的回归测试）。

@@ -2091,5 +2091,27 @@ async function mount(file, api, props = {}, storage = null) {
     } finally { ui.unmount(); }
   });
 
+  await test('player controls exposes rotate button on touch devices and reflects landscape state', async () => {
+    let toggles = 0;
+    const base = {
+      available: false, rate: 1, onRateChange() {}, onToggleFullscreen() {}, onToggleRotate: () => { toggles++; },
+      seriesTitle: '测试', episodes: [], currentIndex: 1, videoRef: { current: null }, stageRef: { current: null }, seriesSkip: { intro: 0, outro: 0 },
+    };
+    const ui = await mount('PlayerControls', { platform: 'android' }, base);
+    try {
+      const rotate = ui.find(n => n.type === 'button' && n.props['aria-label'] === '旋转横屏');
+      assert.ok(rotate, 'touch devices get the rotate control');
+      assert.equal(rotate.props['aria-pressed'], false);
+      rotate.props.onClick();
+      assert.equal(toggles, 1);
+    } finally { ui.unmount(); }
+    const ui2 = await mount('PlayerControls', { platform: 'android' }, { ...base, landscape: true });
+    try {
+      const exit = ui2.find(n => n.type === 'button' && n.props['aria-label'] === '退出横屏');
+      assert.ok(exit);
+      assert.equal(exit.props['aria-pressed'], true);
+    } finally { ui2.unmount(); }
+  });
+
   process.exitCode = failures ? 1 : 0;
 })();

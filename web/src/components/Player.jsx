@@ -115,6 +115,10 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
   const playbackSettingRevision = useRef(0);
   const [windowFill, setWindowFill] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  // 手机横屏观看：优先用 Screen Orientation API 锁横屏（'locked'），不支持时用 CSS 旋转兜底（'css'）。
+  const [rotationMode, setRotationMode] = useState('none');
+  const rotationModeRef = useRef('none');
+  const [portraitViewport, setPortraitViewport] = useState(() => (typeof window !== 'undefined' ? window.innerHeight > window.innerWidth : true));
   const [localLightsEnabled, setLocalLightsEnabled] = useState(false);
   const [localLightsDimmed, setLocalLightsDimmed] = useState(false);
   const lightsOffEnabled = externalLightsEnabled !== undefined ? externalLightsEnabled : localLightsEnabled;
@@ -948,11 +952,45 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
     if (!bgCompatTranscode || !cacheNext || softwareDecode || mobile) releaseCompatPrefetch();
   }, [bgCompatTranscode, cacheNext, softwareDecode, mobile, releaseCompatPrefetch]);
 
+  const resetRotation = useCallback(() => {
+    if (rotationModeRef.current === 'none') return;
+    if (rotationModeRef.current === 'locked') {
+      try { window.screen?.orientation?.unlock?.(); } catch {}
+    }
+    rotationModeRef.current = 'none';
+    setRotationMode('none');
+  }, []);
+
   useEffect(() => {
-    const sync = () => setIsFullscreen(Boolean(stageRef.current && document.fullscreenElement === stageRef.current));
+    const sync = () => {
+      const activeStage = Boolean(stageRef.current && document.fullscreenElement === stageRef.current);
+      setIsFullscreen(activeStage);
+      if (!activeStage) resetRotation();
+    };
     document.addEventListener('fullscreenchange', sync);
     sync();
     return () => document.removeEventListener('fullscreenchange', sync);
+  }, [resetRotation]);
+
+  useEffect(() => {
+    const updateViewport = () => setPortraitViewport(window.innerHeight > window.innerWidth);
+    updateViewport();
+    window.addEventListener('resize', updateViewport);
+    window.addEventListener('orientationchange', updateViewport);
+    return () => {
+      window.removeEventListener('resize', updateViewport);
+      window.removeEventListener('orientationchange', updateViewport);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!active) resetRotation();
+  }, [active, resetRotation]);
+
+  useEffect(() => () => {
+    if (rotationModeRef.current === 'locked') {
+      try { window.screen?.orientation?.unlock?.(); } catch {}
+    }
   }, []);
 
   const toggleLightsOff = useCallback((nextValue) => {
@@ -2448,6 +2486,41 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
     } catch { restoreFullscreenScroll(); showToast('无法进入或退出全屏，请重试'); }
   }, [portrait, windowFill, floatingPlayer.floating, showToast, restoreFullscreenScroll, changeWindowFill]);
 
+  const toggleRotate = useCallback(async () => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    if (rotationModeRef.current !== 'none') {
+      resetRotation();
+      try {
+        const stageDocument = stage.ownerDocument || document;
+        if (stageDocument.fullscreenElement === stage) await stageDocument.exitFullscreen();
+      } catch {}
+      return;
+    }
+    if (document.querySelector('.stealth-mode')) { showToast('请先退出小窗模式'); return; }
+    try {
+      const stageDocument = stage.ownerDocument || document;
+      if (stageDocument.fullscreenElement !== stage && typeof stage.requestFullscreen === 'function') {
+        await stage.requestFullscreen();
+      }
+    } catch {
+      // iPhone Safari 等不支持元素全屏时改用 fixed 覆盖层 + CSS 旋转，仍可横屏观看。
+    }
+    let locked = false;
+    try {
+      const orientation = window.screen?.orientation;
+      if (orientation && typeof orientation.lock === 'function') {
+        await orientation.lock('landscape');
+        locked = true;
+      }
+    } catch {
+      // 浏览器拒绝锁横屏（未全屏 / iOS 不支持）时回退到 CSS 旋转。
+    }
+    const mode = locked ? 'locked' : 'css';
+    rotationModeRef.current = mode;
+    setRotationMode(mode);
+  }, [resetRotation, showToast]);
+
   useEffect(() => () => {
     clearTimeout(videoClickTimer.current);
     clearTimeout(episodeClickTimer.current);
@@ -3260,6 +3333,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
 
   // ===== 渲染 =====
   const containerClass = `player-container${immersive ? ' player-immersive' : ''}`;
+  const rotationClass = rotationMode === 'css' ? `player-stage-landscape${portraitViewport ? ' player-stage-rotated' : ''}` : '';
   if (loading) {
     return <div className={containerClass}><div className="player-empty">{t("加载中…")}</div></div>;
   }
@@ -3470,7 +3544,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
         document.body
       )}
       {createPortal(
-      <div className={`player-stage ${immersive ? 'player-immersive-stage' : ''} ${windowFill ? 'player-window-fill' : ''} ${lightsOffActive ? 'player-lights-stage' : ''}`} data-picture-mode={pictureMode} ref={stageRef}
+      <div className={`player-stage ${immersive ? 'player-immersive-stage' : ''} ${windowFill ? 'player-window-fill' : ''} ${lightsOffActive ? 'player-lights-stage' : ''} ${rotationClass}`} data-picture-mode={pictureMode} ref={stageRef}
         onDoubleClick={(event) => {
           if (event.target.closest('.player-controls, button, input, select, textarea, a, [role="dialog"]')) return;
           clearTimeout(videoClickTimer.current);
@@ -3631,7 +3705,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
         {danmakuSource === 'official'
           ? <OfficialDanmaku clipOffset={movieClip?.start || 0} videoRef={videoRef} source={mediaSource} available={visualActive} danmaku={danmaku} />
           : <CommentDanmaku videoRef={videoRef} source={mediaSource} available={visualActive} danmaku={danmaku} />}
-      <PlayerControls floating={floatingPlayer.floating || nativePictureInPicture} onToggleFloating={async () => {
+      <PlayerControls floating={floatingPlayer.floating || nativePictureInPicture} onToggleRotate={toggleRotate} landscape={rotationMode !== 'none'} onToggleFloating={async () => {
           if (document.querySelector('.stealth-mode')) throw new Error('请先退出小窗模式');
           changeWindowFill(false);
           const video = videoRef.current;
