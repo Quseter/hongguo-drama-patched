@@ -68,7 +68,7 @@ function normalizeHeatText(value) {
 function heatOf(...sources) {
   for (const src of sources) {
     if (!src || typeof src !== 'object') continue;
-    for (const key of ['heat_text', 'heatText', 'hot_text', 'hotText', 'heat', 'popularity_text', 'read_count_text', 'play_count_text']) {
+    for (const key of ['heat_text', 'heatText', 'hot_text', 'hotText', 'heat', 'popularity_text', 'read_count_text', 'play_count_text', 'rec_text']) {
       const formatted = normalizeHeatText(src[key]);
       if (formatted) return formatted;
     }
@@ -118,15 +118,13 @@ function parseSearchPayload(payload, { page = 1 } = {}) {
     }
     return /^\d{1,30}$/.test(String(item?.series_id || ''));
   };
-  for (const cell of Array.isArray(tab.data) ? tab.data : []) {
-    const video = (Array.isArray(cell?.video_data) ? cell.video_data : []).find(playableSeries);
-    // Header/ad/search-suggestion cells have no video_data; their book_id is not a drama.
-    if (!video) continue;
+  const appendVideo = (video, cell, titleHint) => {
+    if (!playableSeries(video)) return;
     const contentType = String(video.content_type ?? 1004);
     const album = contentType === '1003' ? video.album_info || {} : {};
     const seriesId = String(contentType === '1003' ? album.album_id_str || album.album_id : video.series_id);
-    const title = cleanTitle(cell?.search_high_light?.title?.text || album.title || video.title || cell?.cell_name || '');
-    if (!title || seen.has(seriesId)) continue;
+    const title = cleanTitle(titleHint || cell?.search_high_light?.title?.text || album.title || video.title || cell?.cell_name || '');
+    if (!title || seen.has(seriesId)) return;
     seen.add(seriesId);
     const rating = ratingOf(album, video, cell);
     const heat = heatOf(album, video, cell);
@@ -142,6 +140,24 @@ function parseSearchPayload(payload, { page = 1 } = {}) {
       source: 'hongguo',
       url: `https://hongguoduanju.com/detail?series_id=${seriesId}`,
     });
+  };
+  for (const cell of Array.isArray(tab.data) ? tab.data : []) {
+    const videos = Array.isArray(cell?.video_data) ? cell.video_data : [];
+    const direct = videos.find(playableSeries);
+    // Header/ad/search-suggestion cells have no video_data; their book_id is not a drama.
+    if (direct) { appendVideo(direct, cell); continue; }
+    // "系列剧" / "其他版本" cards carry their entries inside lynx_data.cell_data; without parsing them
+    // an App search for a multi-season drama looks like a single title.
+    if (Number(cell?.show_type) !== 612 && cell?.cell_name !== '系列剧' && cell?.cell_name !== '其他版本') continue;
+    let embedded = [];
+    if (typeof cell?.lynx_data === 'string' && cell.lynx_data.length <= 512 * 1024) {
+      try { embedded = JSON.parse(cell.lynx_data)?.cell_data || []; } catch { embedded = []; }
+    }
+    for (const inner of Array.isArray(embedded) ? embedded : []) {
+      for (const video of Array.isArray(inner?.video_data) ? inner.video_data : []) {
+        if (playableSeries(video)) { appendVideo(video, inner, video.title); break; }
+      }
+    }
   }
   const hasMore = tab.has_more === true && page < 50;
   return {
