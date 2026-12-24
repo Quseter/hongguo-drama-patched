@@ -1,0 +1,27 @@
+# Hongguo Full Docker build context: only what the image stages need.
+**
+!Dockerfile
+!package.json
+!package-lock.json
+!vite.config.js
+!LICENSE
+!NOTICE
+!THIRD-PARTY-NOTICES.md
+!web/
+!web/**
+!server/
+!server/**
+!core/
+!core/native/
+!core/native/**
+!build/
+!build/ffmpeg/
+!build/ffmpeg/linux-x64/
+!build/ffmpeg/linux-x64/**
+!build/ffmpeg/COPYING.*
+!build/ffmpeg/LICENSE.md
+!build/ffmpeg/LIBREMPEG-*
+!build/ffmpeg/FFMPEG-NOTICE.txt
+server/**/*.test.cjs
+core/native/**/*.test.cjs
+core/native/**/*.test.js

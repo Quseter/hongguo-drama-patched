@@ -1,0 +1,14 @@
+node_modules/
+dist-react/
+dist/
+data/
+downloads/
+docker-data/
+.env
+*.log
+
+# 媒体工具二进制体积较大，不随源码仓库分发（保留同目录许可证文本）
+build/ffmpeg/linux-x64/ffmpeg
+build/ffmpeg/linux-x64/ffprobe
+build/ffmpeg/linux-x64/librempeg
+build/ffmpeg/win32-x64/*.exe

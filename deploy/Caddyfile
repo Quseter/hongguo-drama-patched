@@ -1,0 +1,25 @@
+# Caddy front door for Hongguo Full (compose profile "https").
+# Set HONGGUO_DOMAIN to a real hostname for automatic Let's Encrypt certificates;
+# the default "localhost" uses Caddy's internal CA (self-signed).
+{$HONGGUO_DOMAIN:localhost} {
+	# Never compress SSE (/api/events), byte-range video (/api/stream, /api/files),
+	# or the RPC endpoints — everything else (HTML/JS/CSS) is compressed.
+	@compressible not path /api/events /api/stream/* /api/files/* /api/rpc/*
+	encode @compressible zstd gzip
+
+	# flush_interval -1 streams SSE events immediately instead of buffering them.
+	reverse_proxy hongguo:3000 {
+		flush_interval -1
+		transport http {
+			read_timeout 1h
+			response_header_timeout 120s
+		}
+	}
+
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Strict-Transport-Security "max-age=31536000"
+	}
+}

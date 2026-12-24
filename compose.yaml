@@ -1,0 +1,97 @@
+# 红果短剧统一版（Hongguo Full）Compose —— 源码构建 / 本地镜像版（单文件自带全部默认值，不需要 .env）
+#
+#   hongguo         Web 界面 + RPC + SSE + 在线播放 + 账号会话，并同时消费队列（HONGGUO_ROLE=api）
+#   hongguo-worker  下载/合并消费者，不监听端口（HONGGUO_ROLE=worker，profile "worker"，可 --scale）
+#   caddy           TLS 反代，对 SSE 关闭压缩并 flush（profile "https"）
+#
+# 用法：
+#   把 HONGGUO_TOKEN 改成自己的随机串（openssl rand -hex 32）
+#   mkdir -p downloads && sudo chown -R 1000:1000 downloads   # Linux 上必须；/data 用命名卷不用管
+#   docker compose up -d                # 已有本地镜像 hongguo-full:0.1.0 则直接用，否则按 Dockerfile 构建
+#   docker compose up -d --build        # 强制从源码构建
+#   浏览器打开 http://127.0.0.1:3000/?token=<HONGGUO_TOKEN>
+#
+# 可选：
+#   docker compose --profile worker up -d --scale hongguo-worker=2
+#   docker compose --profile https up -d          # 在 caddy.environment 里改 HONGGUO_DOMAIN
+#
+# 所有可调项都直接写在本文件里：端口/监听地址、数据与下载目录、运行用户、缓存上限、镜像标签。
+# /data 默认用命名卷 hongguo-data（首次创建自动继承镜像里 1000:1000，开箱可写）；改宿主机目录时
+# 先 mkdir + chown 1000:1000，且必须在本地文件系统（tasks.db 是 SQLite WAL，NFS/SMB 上锁不可靠）。
+# 离线 tar.gz 部署用的镜像版由 deploy/compose.offline.yaml 渲染（只差：无 build + pull_policy: never）。
+name: hongguo-full
+
+# api 与 worker 共用的环境变量（两个角色的 HONGGUO_TOKEN 必须一致）
+x-hongguo-env: &hongguo-env
+  # 访问令牌：32 至 256 字符、不含空白。默认值只是占位，请改成自己的随机串（openssl rand -hex 32）。
+  HONGGUO_TOKEN: "CHANGE-ME-0123456789abcdef0123456789abcdef"
+  # 根文件系统只读：ffmpeg/librempeg 子进程与 Node 缓存把 HOME 指到 tmpfs
+  HOME: /tmp
+
+x-hongguo: &hongguo
+  # 镜像标签；升级镜像时改成新版本号
+  image: hongguo-full:0.1.9
+  build:
+    context: .
+    dockerfile: Dockerfile
+  platform: linux/amd64
+  # 容器内进程 uid/gid，需对挂载目录可写；改了这里记得同步 chown 宿主机目录
+  user: "1000:1000"
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp:size=256m,mode=1777
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  stop_grace_period: 45s
+  restart: unless-stopped
+  volumes:
+    # 数据目录（tasks.db、settings.json、playback.json、account.key、account-session.bin、stream-cache…）
+    - "hongguo-data:/data"
+    # 下载与合并产物；可改成 "/srv/hongguo/downloads:/downloads" 等宿主机路径
+    - "./downloads:/downloads"
+
+services:
+  # Web 界面 + RPC + SSE + 在线播放 + 账号会话；同时也会消费下载/合并队列（单容器即全功能）
+  hongguo:
+    <<: *hongguo
+    environment:
+      <<: *hongguo-env
+      HONGGUO_ROLE: api
+      # 在线播放本地准备缓存上限（MB，最小 32，按 LRU 淘汰，跳过正在播放）
+      HONGGUO_STREAM_CACHE_MB: "1024"
+    ports:
+      # 默认只监听本机；要局域网/公网访问改成 "0.0.0.0:3000:3000" 并务必先改 HONGGUO_TOKEN
+      - "127.0.0.1:3000:3000"
+
+  # 可选下载/合并 worker：docker compose --profile worker up -d --scale hongguo-worker=2
+  # 与 api 共享 /data，任务通过 SQLite 任务库的 owner + 60s 租约原子认领，不会重复下载
+  hongguo-worker:
+    <<: *hongguo
+    profiles: ["worker"]
+    environment:
+      <<: *hongguo-env
+      HONGGUO_ROLE: worker
+
+  # 可选 HTTPS 入口：docker compose --profile https up -d
+  # 需要 deploy/Caddyfile；localhost 用 Caddy 内部 CA 自签证书，真实域名会自动申请 Let's Encrypt 证书。
+  # 80/443 被占用时改 ports。
+  caddy:
+    image: caddy:2.10-alpine
+    profiles: ["https"]
+    depends_on: [hongguo]
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      HONGGUO_DOMAIN: "localhost"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+
+volumes:
+  hongguo-data:
+  caddy-data:
+  caddy-config:

@@ -1,0 +1,50 @@
+# 红果短剧统一版（Hongguo Full）—— 极空间 x86 NAS 专用（Z423 实测布局）
+#
+# 配套镜像：hongguo-full:0.1.9
+#   镜像包 hongguo-full-0.1.9-linux-amd64.tar.gz 已放在 NAS 的「个人空间 / docker compose」目录，
+#   先在 极空间 Docker → 镜像 → 导入 里选中它，镜像列表出现 hongguo-full / 0.1.9 后再部署本项目。
+#
+# 极空间用法：Docker → 项目 → 新建（项目名 hongguo-full）→ 粘贴本文件全部内容 → 部署
+# 部署后访问：http://<NAS-IP>:3003/（默认不启用访问令牌，局域网直接打开）
+#
+# 与通用版（dist/docker-compose.yml）的差异，都是为极空间改的：
+#   1) 去掉 Caddy：极空间 80/443 被系统占用，HTTP 直接走 3003（hongguo-web 占 8000、hongguo-drama 占 3002）
+#   2) 命名卷 hongguo-data 改成 ./data：极空间网页编排不支持命名卷，会自动改写成项目目录下的相对目录
+#   3) user 改成 "0:0"：极空间新建的目录属主是 root，按镜像默认的 1000:1000 写 /data 会 EACCES
+#      （hongguo-web 也是这个原因改的 root；只读根文件系统 + cap_drop ALL + no-new-privileges 仍在）
+#   4) 展开 YAML 锚点、行内列表改块列表：避免在极空间网页里粘贴/保存时被改写
+#   5) 下载目录直接指向极影视媒体库里的「📡 红果短剧/整合版」，下载完成即可在极影视里刮削观看
+#   6) 不设置 HONGGUO_TOKEN：0.1.1 起访问令牌可留空，打开网页不再要求输入令牌
+#      （如需重新启用，取消下面 HONGGUO_TOKEN 的注释并填 32~256 位随机串，如 openssl rand -hex 32）
+services:
+  hongguo:
+    image: hongguo-full:0.1.9
+    platform: linux/amd64
+    user: "0:0"
+    ports:
+      - "3003:3000"
+    environment:
+      # 访问令牌（可选）：不配置即关闭登录门禁，只适合可信局域网。
+      # HONGGUO_TOKEN: "用 openssl rand -hex 32 生成"
+      # api 角色：Web 界面 + RPC + SSE + 在线播放 + 账号会话，同时消费下载/合并队列
+      HONGGUO_ROLE: "api"
+      # 在线播放本地准备缓存上限（MB，最小 32，按 LRU 淘汰，跳过正在播放）
+      HONGGUO_STREAM_CACHE_MB: "1024"
+      # 根文件系统只读，Node/ffmpeg 的 HOME 指到 tmpfs
+      HOME: "/tmp"
+      TZ: "Asia/Shanghai"
+    volumes:
+      # 数据目录：tasks.db、settings.json、playback.json、account.key、stream-cache、logs/app.log…
+      - "./data:/data"
+      # 下载与合并产物：极空间实际宿主机路径（与 hongguo-web 的挂载同一套 /tmp/zfsv3 前缀）
+      - "/tmp/zfsv3/sata13/13914465863/data/🏛️ 媒体库/📡 红果短剧/整合版:/downloads"
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - "/tmp:size=256m,mode=1777"
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    stop_grace_period: 45s
