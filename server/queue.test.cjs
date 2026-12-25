@@ -187,7 +187,7 @@ test('queue: storage usage, series library and file deletion', async t => {
     queue.drain();
     await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
 
-    const usage = queue.storageUsage();
+    const usage = await queue.storageUsage();
     assert.equal(usage.success, true);
     assert.equal(usage.totalFiles, 2);
     assert.ok(usage.totalBytes > 0);
@@ -195,7 +195,7 @@ test('queue: storage usage, series library and file deletion', async t => {
     assert.equal(usage.series[0].series_id, '123');
     assert.equal(usage.series[0].files, 2);
 
-    const library = queue.seriesList({ downloadedOnly: true });
+    const library = await queue.seriesList({ downloadedOnly: true });
     assert.equal(library.length, 1);
     assert.equal(library[0].completed, 2);
     assert.equal(library[0].series_title, '测试短剧');
@@ -239,7 +239,7 @@ test('merge: start, run, publish and optionally delete sources', async t => {
     const mergedFile = store.output(store.get(started.id));
     assert.equal(fs.readFileSync(mergedFile, 'utf8'), 'fake-video:1001fake-video:1002');
     assert.equal(events.some(e => e.event === 'merge-completed' && e.data.id === started.id), true);
-    assert.equal(queue.storageUsage().series[0].merged, 1);
+    assert.equal((await queue.storageUsage()).series[0].merged, 1);
 
     // completed merge records can be removed
     assert.equal(queue.deleteMergeTask(started.id).success, true);
@@ -596,4 +596,29 @@ test('storage: legacy layout files are migrated to localized names on startup', 
     assert.equal(fs.readFileSync(path.join(downloadRoot, expected), 'utf8'), 'legacy-video-bytes');
     assert.equal(fs.existsSync(legacyDir), false);
     assert.equal(migrated.artifact(task).stat.size, 18);
+});
+
+test('download task listings stay responsive while series file checks wait on slow storage', async t => {
+    const { queue } = setup(t);
+    await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }] });
+    queue.drain();
+    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
+
+    const original = fs.promises.lstat;
+    let release; const gate = new Promise(resolve => { release = resolve; });
+    fs.promises.lstat = async (...args) => { await gate; return original(...args); };
+    try {
+        const listing = queue.seriesList({ downloadedOnly: true });
+        // Task listing is CPU/SQLite only and must resolve immediately even while file stats are blocked.
+        const tasks = queue.listTasks();
+        assert.equal(tasks.length, 2);
+        assert.equal(tasks.every(task => task.status === 'completed'), true);
+        release();
+        const library = await listing;
+        assert.equal(library.length, 1);
+        assert.equal(library[0].completed, 2);
+    } finally {
+        release();
+        fs.promises.lstat = original;
+    }
 });

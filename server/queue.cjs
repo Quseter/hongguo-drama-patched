@@ -22,6 +22,22 @@ const STATUS_MAP = {
   interrupted: 'stopped',
 };
 
+async function mapLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let index = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (index < items.length) {
+      const i = index++;
+      results[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+const FILE_STAT_TTL_MS = 15000;
+const FILE_STAT_CONCURRENCY = 8;
+
 function mapStatus(status) {
   return STATUS_MAP[status] || 'failed';
 }
@@ -63,6 +79,7 @@ class Queue {
     this.liveMerge = new Map();
     this.liveBytes = new Map();
     this.lastEmit = new Map();
+    this.fileStatCache = new Map();
     this.stopped = false;
     this.pollTimer = null;
     this.downloadTimer = null;
@@ -264,6 +281,28 @@ class Queue {
     } catch {
       return false;
     }
+  }
+
+  async statFileCached(task) {
+    const file = this.fileOf(task);
+    const key = `${task.id}:${task.updatedAt || ''}:${file}`;
+    const cached = this.fileStatCache.get(key);
+    const now = Date.now();
+    if (cached && cached.expires > now) return cached;
+    let exists = false, size = 0;
+    try {
+      const stat = await fs.promises.lstat(file);
+      if (stat.isFile() && !stat.isSymbolicLink()) { exists = true; size = stat.size; }
+    } catch {}
+    const entry = { exists, size, expires: now + FILE_STAT_TTL_MS };
+    if (this.fileStatCache.size > 20000) this.fileStatCache.clear();
+    this.fileStatCache.set(key, entry);
+    return entry;
+  }
+
+  async fileExistsAsync(task) {
+    const stat = await this.statFileCached(task);
+    return stat.exists && stat.size > 0;
   }
 
   // ── download views ─────────────────────────────────────────────────────────
@@ -659,21 +698,21 @@ class Queue {
     return { success: failed === 0, count, freed, failed, skipped, fileCount, ...(skipped ? { warning: `${skipped} 部剧有任务进行中，已跳过` } : {}) };
   }
 
-  storageUsage() {
+  async storageUsage() {
     const bySeries = new Map();
     let totalBytes = 0, totalFiles = 0;
-    for (const task of this.store.tasks) {
+    const tasks = this.store.tasks;
+    const stats = await mapLimit(tasks, FILE_STAT_CONCURRENCY, task => this.statFileCached(task));
+    for (let i = 0; i < tasks.length; i++) {
+      const task = tasks[i], stat = stats[i];
       const sid = String(task.seriesId);
       let entry = bySeries.get(sid);
       if (!entry) { entry = { series_id: sid, series_title: task.seriesTitle || '', total: 0, files: 0, bytes: 0, merged: 0, episodes: new Set() }; bySeries.set(sid, entry); }
       if (task.type === 'download') entry.episodes.add(task.episodeIndex);
-      try {
-        const stat = fs.lstatSync(this.fileOf(task));
-        if (stat.isFile() && !stat.isSymbolicLink()) {
-          entry.bytes += stat.size; entry.files++; totalBytes += stat.size; totalFiles++;
-          if (task.type === 'merge') entry.merged++;
-        }
-      } catch {}
+      if (stat.exists) {
+        entry.bytes += stat.size; entry.files++; totalBytes += stat.size; totalFiles++;
+        if (task.type === 'merge') entry.merged++;
+      }
     }
     const series = [...bySeries.values()]
       .map(entry => ({ series_id: entry.series_id, series_title: entry.series_title, total: entry.episodes.size, files: entry.files, bytes: entry.bytes, merged: entry.merged }))
@@ -681,7 +720,7 @@ class Queue {
     return { success: true, totalBytes, totalFiles, series };
   }
 
-  seriesList(options = {}) {
+  async seriesList(options = {}) {
     const groups = new Map();
     for (const task of this.store.tasks) {
       if (task.type !== 'download') continue;
@@ -699,9 +738,14 @@ class Queue {
         });
       }
     }
+    // Stat completed episodes asynchronously with a small bounded pool so slow NAS mounts never
+    // block the event loop (the download task list must stay responsive while this runs).
+    const completedEntries = [];
+    for (const group of groups.values()) for (const ep of group.episodes.values()) if (ep.status === 'completed') completedEntries.push(ep);
+    await mapLimit(completedEntries, FILE_STAT_CONCURRENCY, async ep => { ep._fileExists = await this.fileExistsAsync(ep._task); });
     let list = [...groups.values()].map(group => {
-      const episodes = [...group.episodes.values()].sort((a, b) => a.vid_index - b.vid_index).map(({ _stamp, _task, ...rest }) => rest);
-      const completed = [...group.episodes.values()].filter(ep => ep.status === 'completed' && this.fileExists(ep._task)).length;
+      const episodes = [...group.episodes.values()].sort((a, b) => a.vid_index - b.vid_index).map(({ _stamp, _task, _fileExists, ...rest }) => rest);
+      const completed = [...group.episodes.values()].filter(ep => ep.status === 'completed' && ep._fileExists === true).length;
       const meta = this.store.metaOf(group.metaTask);
       return {
         series_id: group.series_id, series_title: group.series_title, series_name: meta.rawSeriesName,

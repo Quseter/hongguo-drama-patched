@@ -76,8 +76,8 @@ npm run dist:desktop:linux # Linux：AppImage（需在 Linux 构建）
 
 ```sh
 cd dist
-sha256sum -c hongguo-full-0.1.11-linux-amd64.tar.gz.sha256
-docker load -i hongguo-full-0.1.11-linux-amd64.tar.gz        # Loaded image: hongguo-full:0.1.11
+sha256sum -c hongguo-full-0.1.12-linux-amd64.tar.gz.sha256
+docker load -i hongguo-full-0.1.12-linux-amd64.tar.gz        # Loaded image: hongguo-full:0.1.12
 mkdir -p downloads && sudo chown -R 1000:1000 downloads      # 默认下载目录需 node(1000) 可写
 # 编辑 docker-compose.yml：把 x-hongguo-env.HONGGUO_TOKEN 的 CHANGE-ME-… 换成 $(openssl rand -hex 32)
 docker compose up -d                                         # 不需要 --build

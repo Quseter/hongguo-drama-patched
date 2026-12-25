@@ -30,7 +30,7 @@ x-hongguo-env: &hongguo-env
 
 x-hongguo: &hongguo
   # 镜像标签；升级镜像时改成新版本号
-  image: hongguo-full:0.1.11
+  image: hongguo-full:0.1.12
   build:
     context: .
     dockerfile: Dockerfile

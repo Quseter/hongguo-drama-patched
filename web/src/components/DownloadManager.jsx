@@ -298,7 +298,6 @@ function DownloadManager({ onNavigate, active = true }) {
       finally { verifying = false; }
     }, 1000);
     loadQueue();
-    loadSeriesList();
     loadMergeTasks();
     const patches = new Map();
     let batchTimer = null, fullRefresh = false, reorder = false, seriesDirty = false, queueDirty = false;
