@@ -1,10 +1,10 @@
-# 极空间（ZOS / x86 NAS）部署说明 —— 红果短剧统一版 hongguo-full 0.1.12
+# 极空间（ZOS / x86 NAS）部署说明 —— 红果短剧统一版 hongguo-full 0.1.13
 
 ## 目录约定
 
 | 用途 | NAS 路径（文件管理里看到的位置） | 说明 |
 | --- | --- | --- |
-| 镜像包 | `/nvme17/my/data/docker compose/hongguo-full-0.1.12-linux-amd64.tar.gz` | 与已有的 moviepilot、hongguo-web 镜像包放一起 |
+| 镜像包 | `/nvme17/my/data/docker compose/hongguo-full-0.1.13-linux-amd64.tar.gz` | 与已有的 moviepilot、hongguo-web 镜像包放一起 |
 | 项目文件 | `/nvme17/my/data/appData/hongguo-full/docker-compose.yml` | 极空间「Docker → 项目」以项目名建目录 |
 | 数据 | 项目目录下 `./data`（`/nvme17/my/data/appData/hongguo-full/data`） | tasks.db、settings.json、playback.json、account.key、播放缓存 |
 | 日志 | 项目目录下 `./data/logs/app.log`（`/nvme17/my/data/appData/hongguo-full/data/logs`） | 0.1.1 起持续落盘，单文件 5 MB，保留 `app.log.1`~`app.log.4` |
@@ -13,11 +13,11 @@
 
 ## 部署步骤（极空间客户端 / 网页端）
 
-1. **导入镜像**：Docker → 镜像 → 导入（本地镜像文件）→ 选 `docker compose/hongguo-full-0.1.12-linux-amd64.tar.gz` → 等待解析完成。
-   导入后镜像列表应出现 `hongguo-full`，标签 `0.1.12`（大小约 250 MB）。
+1. **导入镜像**：Docker → 镜像 → 导入（本地镜像文件）→ 选 `docker compose/hongguo-full-0.1.13-linux-amd64.tar.gz` → 等待解析完成。
+   导入后镜像列表应出现 `hongguo-full`，标签 `0.1.13`（大小约 250 MB）。
 2. **新建项目**：Docker → 项目 → 新建 → 项目名 `hongguo-full` → 把 `deploy/zspace/docker-compose.yml` 的全部内容粘进去 → 部署。
    - 若界面支持「选择目录 / 导入 compose 文件」，直接选 `/nvme17/my/data/appData/hongguo-full`。
-   - 若此前已建过 `hongguo-full` 项目：把 compose 里的 `image:` 改成 `hongguo-full:0.1.12`，删掉 `HONGGUO_TOKEN` 那一行（或按注释重新填），重新部署。
+   - 若此前已建过 `hongguo-full` 项目：把 compose 里的 `image:` 改成 `hongguo-full:0.1.13`，删掉 `HONGGUO_TOKEN` 那一行（或按注释重新填），重新部署。
 3. **访问**：`http://<NAS-IP>:3003/`
    - 本机 NAS IP 为 `192.168.31.207`（可在 系统设置 → 网络 查看）。
    - 0.1.1 起默认不启用访问令牌，打开即可使用。**任何能访问 3003 端口的设备都能操作**，仅建议在可信局域网使用；需要门禁时在 compose 里取消 `HONGGUO_TOKEN` 注释并填 32~256 位随机串（`openssl rand -hex 32`），然后重新部署，访问时用 `?token=<该令牌>` 首次进入。
@@ -42,6 +42,12 @@
 | YAML 写法 | 锚点 + 行内列表 | 全部展开、块列表，避免网页粘贴被改写 |
 
 其余安全项保持一致：`read_only` 根文件系统、`/tmp` tmpfs、`cap_drop: [ALL]`、`no-new-privileges`、`init`、`stop_grace_period: 45s`。
+
+## 0.1.13 新增（下载任务按剧集合集展示）
+
+- 下载管理「下载任务」页改为按剧集（合集）展示：每部剧一行，显示剧名、已下载 N / M 集、汇总状态与进度条；点击行或右侧箭头可展开查看每一集的状态、进度与停止/重试/打开文件夹/删除操作。
+- 合集行支持整部剧勾选（半选状态提示）、「重试失败」与「移除」（确认时可选择同时删除本地文件）；分页改为每页 50 部剧，顶部显示「共 N 部 · 共 M 集 · 当前 a-b 部」。
+- 渲染行数从每集一行降为每剧一行（进度刷新时不再重绘上千行），打开更快；新增 UI 回归用例；`npm test` 40 项通过。
 
 ## 0.1.12 修复（打开下载管理加载下载任务很慢）
 

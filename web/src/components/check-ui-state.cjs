@@ -2113,5 +2113,40 @@ async function mount(file, api, props = {}, storage = null) {
     } finally { ui2.unmount(); }
   });
 
+  await test('download manager groups tasks by series and expands episodes on demand', async () => {
+    const makeTask = (id, seriesId, seriesTitle, index, status, extra = {}) => ({
+      id, type: 'hongguo', title: `《${seriesTitle}》第1季 S01E00${index}`, filename: `${id}.mp4`, status,
+      progress: status === 'downloading' ? 40 : status === 'completed' ? 100 : 0,
+      receivedBytes: 0, totalBytes: 0, startTime: index,
+      hongguoInfo: { vid: `v${id}`, series_id: seriesId, series_title: seriesTitle, series_name: seriesTitle, season: 1, vid_index: index, ep_title: `第${index}集标题` },
+      videoInfo: { cover: '' }, ...extra,
+    });
+    const tasks = [
+      makeTask('a1', 'A', '剧甲', 1, 'completed'), makeTask('a2', 'A', '剧甲', 2, 'completed'), makeTask('a3', 'A', '剧甲', 3, 'completed'),
+      makeTask('b1', 'B', '剧乙', 1, 'downloading'), makeTask('b2', 'B', '剧乙', 2, 'failed', { error: '超时' }),
+    ];
+    const ui = await mount('DownloadManager', { getDownloadTasks: async () => tasks, getMergeTasks: async () => [], getSeriesList: async () => [] });
+    try {
+      await ui.flush();
+      const groupRows = () => ui.nodes().filter(n => typeof n.props.className === 'string' && n.props.className.includes('dm-group-row'));
+      const episodeRows = () => ui.nodes().filter(n => typeof n.props.className === 'string' && n.props.className.includes('dm-episode'));
+      assert.ok(ui.text().includes('共 2 部'), 'summary counts series instead of episodes');
+      assert.ok(ui.text().includes('已下载 3 / 3 集'), 'group row shows downloaded / total episodes');
+      assert.equal(groupRows().length, 2, 'one row per series');
+      assert.equal(episodeRows().length, 0, 'episodes stay collapsed until expanded');
+
+      const rowA = groupRows().find(row => JSON.stringify(row).includes('剧甲'));
+      rowA.props.onClick();
+      ui.render();
+      assert.equal(episodeRows().length, 3, 'expanding a series reveals its episodes');
+
+      const checkbox = groupRows().find(row => JSON.stringify(row).includes('剧甲'))
+        .children.find(child => child && child.type === 'input');
+      checkbox.props.onChange();
+      ui.render();
+      assert.ok(ui.text().includes('已选 3 集'), 'group checkbox selects every episode in the series');
+    } finally { ui.unmount(); }
+  });
+
   process.exitCode = failures ? 1 : 0;
 })();

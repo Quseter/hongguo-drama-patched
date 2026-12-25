@@ -560,3 +560,23 @@
 .dm-merge-pool-row.checked { background: var(--accent-soft); }
 .dm-merge-pool-row input { accent-color: var(--accent); }
 @media (max-width: 900px) { .dm-merge-trigger { margin-left: 0; } .dm-files-summary { margin-left: 0; } }
+
+/* 下载任务：按剧集合集展示（一部剧一行，可展开查看分集） */
+.dm-groups { border-top: 1px solid var(--border); }
+.dm-group { border-bottom: 1px solid var(--border); }
+.dm-group > .dm-group-row { border-bottom: 0; padding: 14px 4px; }
+.dm-group-row .dm-task-actions { align-items: center; }
+.dm-group-remove, .dm-group-retry { height: 30px; padding: 0 12px; font-size: 12px; }
+.dm-group-retry { display: inline-flex; align-items: center; gap: 4px; }
+.dm-group-toggle { flex-shrink: 0; }
+.dm-group-episodes { margin: 0 0 10px 44px; padding-left: 4px; border-top: 1px dashed var(--border); }
+.dm-group-episodes .dm-task { border-bottom: 0; border-radius: 0; padding: 10px 6px; gap: 10px; }
+.dm-group-episodes .dm-task + .dm-task { border-top: 1px solid var(--border); }
+.dm-group-episodes .dm-task-title { font-size: 12.5px; }
+.dm-group-episodes .dm-progress { margin-top: 6px; }
+@media (max-width: 640px) {
+  .dm-group > .dm-group-row { gap: 8px; padding: 12px 0; flex-wrap: wrap; }
+  .dm-group-row .dm-task-actions { width: 100%; padding-left: 24px; }
+  .dm-group-episodes { margin-left: 8px; }
+  .dm-group-remove, .dm-group-retry { padding: 0 9px; }
+}

@@ -2,7 +2,7 @@ import { t, useLanguage, getLanguage } from '../i18n';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import useDialogKeyboard from './useDialogKeyboard';
 import './DownloadManager.css';
-import { Download, Trash2, RefreshCw, X, Film, Square, Folder, Zap, CheckSquare, Play, Pause, Layers } from './icons';
+import { Download, Trash2, RefreshCw, X, Film, Square, Folder, Zap, CheckSquare, Play, Pause, Layers, ChevronDown, ChevronRight } from './icons';
 
 const STATUS_TEXT = {
   pending: '等待中',
@@ -47,20 +47,60 @@ const episodeLabel = task => {
   return index ? `第${String(index).padStart(3, '0')}集` : '';
 };
 
-function sortTasks(list) {
-  const key = seriesKey;
+// The tasks tab lists one row per series (a "合集") instead of one row per episode.
+// Thousands of episode rows made the tab slow to render and noisy to read.
+function buildTaskGroups(list) {
   const groups = new Map();
   for (const task of list) {
-    const group = groups.get(key(task)) || { rank: 99, time: 0 };
-    group.rank = Math.min(group.rank, STATUS_ORDER[task.status] ?? 99);
+    const key = seriesKey(task);
+    let group = groups.get(key);
+    if (!group) {
+      const info = task.hongguoInfo || {};
+      group = {
+        key,
+        title: seriesLabel(task),
+        cover: info.cover || task.videoInfo?.cover || '',
+        tasks: [],
+        rank: 99,
+        time: 0,
+        completed: 0, active: 0, pending: 0, waiting: 0, failed: 0, stopped: 0,
+        progressSum: 0,
+      };
+      groups.set(key, group);
+    }
+    group.tasks.push(task);
     group.time = Math.max(group.time, task.startTime || 0);
-    groups.set(key(task), group);
+    if (isWaitingRetry(task)) {
+      group.rank = Math.min(group.rank, STATUS_ORDER.pending);
+      group.waiting += 1;
+      continue;
+    }
+    group.rank = Math.min(group.rank, STATUS_ORDER[task.status] ?? 99);
+    if (task.status === 'downloading') {
+      group.active += 1;
+      group.progressSum += Math.max(0, Math.min(100, Number(task.progress) || 0));
+    } else if (task.status === 'pending') group.pending += 1;
+    else if (task.status === 'completed') group.completed += 1;
+    else if (task.status === 'failed') group.failed += 1;
+    else if (task.status === 'stopped') group.stopped += 1;
   }
-  return [...list].sort((a, b) => {
-    const ka = key(a), kb = key(b), ga = groups.get(ka), gb = groups.get(kb);
-    if (ka !== kb) return ga.rank - gb.rank || gb.time - ga.time || ka.localeCompare(kb, 'zh-CN', { numeric: true });
-    return (Number(a.hongguoInfo?.vid_index) || 0) - (Number(b.hongguoInfo?.vid_index) || 0) || (a.startTime || 0) - (b.startTime || 0);
-  });
+  const episodeOrder = task => Number(task.hongguoInfo?.vid_index) || 0;
+  return [...groups.values()]
+    .map((group) => {
+      group.tasks.sort((a, b) => episodeOrder(a) - episodeOrder(b) || (a.startTime || 0) - (b.startTime || 0));
+      const total = group.tasks.length;
+      const progress = total ? Math.min(100, Math.floor(((group.completed + group.progressSum / 100) / total) * 100)) : 0;
+      return { ...group, total, progress };
+    })
+    .sort((a, b) => a.rank - b.rank || b.time - a.time || a.key.localeCompare(b.key, 'zh-CN', { numeric: true }));
+}
+
+function groupStatus(group) {
+  if (group.active > 0) return 'downloading';
+  if (group.pending > 0 || group.waiting > 0) return 'pending';
+  if (group.failed > 0) return 'failed';
+  if (group.stopped > 0) return 'stopped';
+  return 'completed';
 }
 
 function fmtElapsed(seconds) {
@@ -81,6 +121,7 @@ function fmtBytes(bytes) {
 }
 
 const PAGE_SIZE = 100;
+const GROUP_PAGE_SIZE = 50;
 
 function DownloadManager({ onNavigate, active = true }) {
   useLanguage();
@@ -97,6 +138,7 @@ function DownloadManager({ onNavigate, active = true }) {
   const [mergeSelection, setMergeSelection] = useState([]); // ordered [{ seriesId, seriesTitle, taskIds? }]
   const [mergePicking, setMergePicking] = useState(false);
   const [filePage, setFilePage] = useState(1);
+  const [expandedGroups, setExpandedGroups] = useState(new Set());
   const [fileSelected, setFileSelected] = useState(new Set());
   const [confirmAsk, setConfirmAsk] = useState(null); // 删除确认（可勾选删除本地文件）
   const [mergeAsk, setMergeAsk] = useState(false);    // 合并格式选择 / 多选排队
@@ -411,6 +453,32 @@ function DownloadManager({ onNavigate, active = true }) {
     setSelected(next);
   };
 
+  const toggleGroupExpanded = (key) => setExpandedGroups((prev) => {
+    const next = new Set(prev);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  });
+
+  const toggleGroupSelect = (group) => setSelected((prev) => {
+    const next = new Set(prev);
+    const allSelectedInGroup = group.tasks.every((task) => next.has(task.id));
+    for (const task of group.tasks) {
+      if (allSelectedInGroup) next.delete(task.id);
+      else next.add(task.id);
+    }
+    return next;
+  });
+
+  const retryGroupFailed = async (group) => {
+    const ids = group.tasks.filter(needsManualRetry).map((task) => task.id);
+    if (!ids.length) return;
+    const res = await window.electronAPI.retryTasks(ids);
+    await refresh();
+    if (res && res.success) showToast(`已重新加入队列：${res.count} 项`);
+    else showToast((res && res.error) || '重试失败', 'error');
+  };
+
   const clearSelection = () => setSelected(new Set());
   const fmtSize = fmtBytes;
 
@@ -651,9 +719,9 @@ function DownloadManager({ onNavigate, active = true }) {
   };
 
   // Progress updates change row values, not the established series/episode order.
-  const sortedIds = useMemo(() => sortTasks(tasks).map(task => task.id), [orderVersion]);
   const taskById = useMemo(() => new Map(tasks.map(task => [task.id, task])), [tasks]);
   taskIndex.current = taskById;
+  const taskGroups = useMemo(() => buildTaskGroups(tasks), [tasks, orderVersion]);
   const seriesOptions = useMemo(() => {
     const groups = new Map();
     for (const task of tasks) {
@@ -670,19 +738,15 @@ function DownloadManager({ onNavigate, active = true }) {
   const activeFilter = seriesOptions.some(option => option.key === seriesFilter) ? seriesFilter : '';
   const scopedTasks = useMemo(() => activeFilter
     ? tasks.filter(task => seriesKey(task) === activeFilter) : tasks, [tasks, activeFilter]);
-  const scopedIds = useMemo(() => activeFilter
-    ? sortedIds.filter(id => {
-      const task = taskById.get(id);
-      return !!task && seriesKey(task) === activeFilter;
-    }) : sortedIds,
-  [sortedIds, taskById, activeFilter]);
+  const scopedGroups = useMemo(() => activeFilter
+    ? taskGroups.filter(group => group.key === activeFilter) : taskGroups, [taskGroups, activeFilter]);
   const allSelected = scopedTasks.length > 0 && scopedTasks.every(task => selected.has(task.id));
   const selectAll = () => setSelected(new Set(scopedTasks.map(task => task.id)));
-  const pageCount = Math.max(1, Math.ceil(scopedIds.length / PAGE_SIZE));
-  const currentPage = Math.min(page, pageCount);
-  const visibleTasks = useMemo(
-    () => scopedIds.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE).map(id => taskById.get(id)).filter(Boolean),
-    [scopedIds, currentPage, taskById],
+  const groupPageCount = Math.max(1, Math.ceil(scopedGroups.length / GROUP_PAGE_SIZE));
+  const currentGroupPage = Math.min(page, groupPageCount);
+  const visibleGroups = useMemo(
+    () => scopedGroups.slice((currentGroupPage - 1) * GROUP_PAGE_SIZE, currentGroupPage * GROUP_PAGE_SIZE),
+    [scopedGroups, currentGroupPage],
   );
 
   // 已下载分集：所有下载完成的分集，按剧名 + 集数排序
@@ -910,7 +974,7 @@ function DownloadManager({ onNavigate, active = true }) {
 
       <div className="dm-tabs" role="tablist" aria-label={t("下载管理视图")}>
         <button type="button" role="tab" aria-selected={tab === 'tasks'} className={`dm-tab ${tab === 'tasks' ? 'active' : ''}`} onClick={() => setTab('tasks')}>
-          {t("下载任务")}<span className="dm-tab-count">{tasks.length}</span>
+          {t("下载任务")}<span className="dm-tab-count">{taskGroups.length}</span>
         </button>
         <button type="button" role="tab" aria-selected={tab === 'files'} className={`dm-tab ${tab === 'files' ? 'active' : ''}`} onClick={() => setTab('files')}>
           {t("已下载分集")}<span className="dm-tab-count">{completedTasks.length}</span>
@@ -1096,7 +1160,7 @@ function DownloadManager({ onNavigate, active = true }) {
               setPage(1);
             }}
             title={t("选择一部剧后，列表、统计和批量重试只作用于该剧；不选则作用于全部")}>
-            <option value="">{t("全部剧集（{0} 项）", [tasks.length])}</option>
+            <option value="">{t("全部剧集（{0} 部）", [taskGroups.length])}</option>
             {seriesOptions.map(option => (
               <option key={option.key} value={option.key}>
                 {option.label} · {option.count}{option.waiting ? ` · ${t('等待重试')} ${option.waiting}` : ''}{option.failed ? ` · ${t('待重试')} ${option.failed}` : ''}
@@ -1105,27 +1169,27 @@ function DownloadManager({ onNavigate, active = true }) {
           </select>
         </div>
       )}
-      {scopedTasks.length > 0 && <div className="dm-pagination">
+      {scopedGroups.length > 0 && <div className="dm-pagination">
         <div className="dm-selection-summary">
           <button className="btn btn-outline btn-sm" onClick={allSelected ? clearSelection : selectAll}
             title={activeFilter
-              ? t(allSelected ? '取消当前剧的分页选择' : '选中当前剧 {0} 项，包含其他分页', [scopedTasks.length])
-              : t(allSelected ? '取消所有分页中的选择' : '选中全部 {0} 项，包含其他分页', [scopedTasks.length])}>
+              ? t(allSelected ? '取消当前剧的选择' : '选中当前剧 {0} 集，包含其他分页', [scopedTasks.length])
+              : t(allSelected ? '取消所有分页中的选择' : '选中全部 {0} 集，包含其他分页', [scopedTasks.length])}>
             <CheckSquare size={15} />{t(allSelected ? '取消全选' : '全选')}
           </button>
           <button className="btn btn-outline btn-sm" onClick={deleteSelected} disabled={selected.size === 0}
             title={t("删除所有分页中已选的任务，确认时可选择是否同时删除本地文件")}>
-            <Trash2 size={15} />{t("删除已选（")}{t(selected.size)}{t("项）")}</button>
-        <span>{t("共 ")}{t(scopedIds.length)}{t(" 项 · 当前 ")}{t(scopedIds.length ? (currentPage - 1) * PAGE_SIZE + 1 : 0)}-{t(Math.min(currentPage * PAGE_SIZE, scopedIds.length))}{t(" 项")}{t(selected.size > 0 ? ` · 已选 ${selected.size} 项（跨页保留）` : '')}</span>
+            <Trash2 size={15} />{t("删除已选（")}{t(selected.size)}{t("集）")}</button>
+          <span>{t("共 {0} 部", [scopedGroups.length])}{t(" · 共 {1} 集", [scopedTasks.length])}{t(" · 当前 {0}-{1} 部", [scopedGroups.length ? (currentGroupPage - 1) * GROUP_PAGE_SIZE + 1 : 0, Math.min(currentGroupPage * GROUP_PAGE_SIZE, scopedGroups.length)])}{selected.size > 0 ? ` · 已选 ${selected.size} 集（跨页保留）` : ''}</span>
         </div>
         <nav aria-label={t("下载任务分页")}>
-          <button className="btn btn-outline btn-sm" disabled={currentPage <= 1} onClick={() => setPage(currentPage - 1)}>{t("上一页")}</button>
-          <span>{t("第 {0} / {1} 页", [currentPage, pageCount])}</span>
-          <button className="btn btn-outline btn-sm" disabled={currentPage >= pageCount} onClick={() => setPage(currentPage + 1)}>{t("下一页")}</button>
+          <button className="btn btn-outline btn-sm" disabled={currentGroupPage <= 1} onClick={() => setPage(currentGroupPage - 1)}>{t("上一页")}</button>
+          <span>{t("第 {0} / {1} 页", [currentGroupPage, groupPageCount])}</span>
+          <button className="btn btn-outline btn-sm" disabled={currentGroupPage >= groupPageCount} onClick={() => setPage(currentGroupPage + 1)}>{t("下一页")}</button>
         </nav>
       </div>}
 
-      {scopedTasks.length === 0 ? (
+      {scopedGroups.length === 0 ? (
         <div className="dm-empty">
           <Download size={40} />
           <p>{t("暂无下载任务")}</p>
@@ -1133,81 +1197,143 @@ function DownloadManager({ onNavigate, active = true }) {
           {onNavigate && <button className="btn btn-primary" onClick={() => onNavigate('download')}>{t("添加第一部短剧")}</button>}
         </div>
       ) : (
-        <div className="dm-list">
-          {visibleTasks.map((task) => {
-
-            const isSel = selected.has(task.id);
-            const waitingRetry = isWaitingRetry(task);
-            const canStop = task.status === 'downloading' || task.status === 'pending' || waitingRetry;
-            const canRetry = task.status === 'failed' || task.status === 'stopped';
-            const pct = task.progress || 0;
+        <div className="dm-list dm-groups">
+          {visibleGroups.map((group) => {
+            const status = groupStatus(group);
+            const expanded = expandedGroups.has(group.key);
+            const selectedCount = group.tasks.filter((task) => selected.has(task.id)).length;
+            const allInGroupSelected = selectedCount > 0 && selectedCount === group.total;
+            const retryableCount = group.tasks.filter(needsManualRetry).length;
+            const waitingOnly = status === 'pending' && group.pending === 0 && group.waiting > 0;
             return (
-              <div key={task.id} className={`dm-task ${isSel ? 'selected' : ''}`} onClick={() => toggleSelect(task.id)}>
-                <input className="dm-task-select" type="checkbox" aria-label={t(`选择 ${task.title || task.filename}`)} checked={isSel} onClick={(e) => e.stopPropagation()} onChange={() => toggleSelect(task.id)} />
-                <div className="dm-task-cover">
-                  {task.videoInfo && task.videoInfo.cover ? (
-                    <img src={task.videoInfo.cover} alt="" />
-                  ) : (
-                    <div className="cover-placeholder"><Film size={18} /></div>
-                  )}
-                </div>
-                <div className="dm-task-body">
-                  <div className="dm-task-title">{(task.title || task.filename)}</div>
-                  <div className="dm-task-meta">
-                    <span className={`status-tag status-${waitingRetry ? 'pending' : task.status}`}>{t(waitingRetry ? '等待重试' : STATUS_TEXT[task.status] || task.status)}</span>
-                    {waitingRetry && <span className="dm-size">{t("自动重试 ")}{t(task.sourceRetries)}/{t(task.sourceRetryLimit || 3)} · {t(new Date(task.retryAt).toLocaleTimeString(getLanguage(), { hour12: false }))}{t(" 后排队")}</span>}
-                    {task.status === 'downloading' && task.totalBytes > 0 && (
-                      <span className="dm-size">{t(fmtBytes(task.receivedBytes))} / {t(fmtBytes(task.totalBytes))}</span>
-                    )}
-                    {['failed', 'stopped'].includes(task.status) && task.error && <span className="dm-error">{t(task.error)}</span>}
+              <div key={group.key} className={`dm-group ${expanded ? 'expanded' : ''}`}>
+                <div className={`dm-task dm-group-row ${selectedCount > 0 ? 'selected' : ''}`} onClick={() => toggleGroupExpanded(group.key)}>
+                  <input
+                    className="dm-task-select"
+                    type="checkbox"
+                    aria-label={t(`选择 ${group.title}`)}
+                    checked={allInGroupSelected}
+                    ref={(el) => { if (el) el.indeterminate = selectedCount > 0 && !allInGroupSelected; }}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={() => toggleGroupSelect(group)}
+                  />
+                  <div className="dm-task-cover">
+                    {group.cover ? <img src={group.cover} alt="" /> : <div className="cover-placeholder"><Film size={18} /></div>}
                   </div>
-                  {['downloading', 'completed'].includes(task.status) && task.qualityNotice && <div className="dm-quality-notice">{t(task.qualityNotice)}</div>}
-                  {task.nasWarning && <div className="dm-error">{t(task.nasWarning)}</div>}
-                  {task.metadataWarning && <div className="dm-error">{t(task.metadataWarning)}</div>}
-                  {(task.status === 'downloading' || task.status === 'pending') && (
-                    <div className="dm-progress">
-                      <div className="dm-progress-bar">
-                        <div className="dm-progress-fill" style={{ width: pct + '%' }}></div>
-                      </div>
-                      <span className="dm-pct">{t(pct)}%</span>
+                  <div className="dm-task-body">
+                    <div className="dm-task-title">{group.title}</div>
+                    <div className="dm-task-meta">
+                      <span className="dm-size">{t("已下载 {0} / {1} 集", [group.completed, group.total])}</span>
+                      {group.failed > 0 && <span className="dm-error">{t("失败 {0}", [group.failed])}</span>}
+                      {group.stopped > 0 && <span className="dm-size">{t("已停止 {0}", [group.stopped])}</span>}
+                      {group.waiting > 0 && <span className="dm-size">{t("等待重试 {0}", [group.waiting])}</span>}
+                      {status === 'downloading' && <span className="dm-size">{group.progress}%</span>}
                     </div>
-                  )}
-                </div>
-                <div className="dm-task-actions" onClick={(e) => e.stopPropagation()}>
-                  {canStop && (
-                    <button className="icon-btn" title={t(waitingRetry ? '停止自动重试' : '停止')} onClick={async () => {
-                      try {
-                        const result = await window.electronAPI.stopDownload(task.id);
-                        if (!result?.success) throw new Error(result?.error || '停止失败');
-                        await refresh();
-                      } catch (error) { showToast(error.message || '停止失败', 'error'); }
-                    }}>
-                      <Square size={16} />
+                    {(status === 'downloading' || group.pending > 0) && (
+                      <div className="dm-progress">
+                        <div className="dm-progress-bar" role="progressbar" aria-label={t("下载进度")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={group.progress}>
+                          <div className="dm-progress-fill" style={{ width: `${group.progress}%` }}></div>
+                        </div>
+                        <span className="dm-pct">{group.progress}%</span>
+                      </div>
+                    )}
+                  </div>
+                  <div className="dm-task-actions" onClick={(e) => e.stopPropagation()}>
+                    <span className={`status-tag status-${status}`}>{t(waitingOnly ? '等待重试' : STATUS_TEXT[status] || status)}</span>
+                    {retryableCount > 0 && (
+                      <button type="button" className="btn btn-outline btn-sm dm-group-retry" title={t("重试该剧失败/已停止的分集")} onClick={() => retryGroupFailed(group)}>
+                        <RefreshCw size={14} />{t("重试失败")}
+                      </button>
+                    )}
+                    <button type="button" className="btn btn-outline btn-sm dm-group-remove" title={t("移除该剧全部下载任务")} onClick={() => askDelete(group.tasks, `移除《${group.title}》全部 ${group.total} 集任务`)}>
+                      {t("移除")}
                     </button>
-                  )}
-                  {canRetry && (
-                    <button className="icon-btn" title={t(waitingRetry ? '手动重试（共享冷却可能延后开始）' : '重试')} onClick={async () => {
-                      try {
-                        const result = await window.electronAPI.retryTask(task.id);
-                        if (!result?.success) throw new Error(result?.error || '重试失败');
-                      } catch (error) { showToast(error.message || '重试失败', 'error'); }
-                    }}>
-                      <RefreshCw size={16} />
+                    <button
+                      type="button"
+                      className="icon-btn dm-group-toggle"
+                      aria-expanded={expanded}
+                      aria-label={t(expanded ? '收起分集' : '展开分集')}
+                      title={t(expanded ? '收起分集' : '展开分集')}
+                      onClick={(e) => { e.stopPropagation(); toggleGroupExpanded(group.key); }}
+                    >
+                      {expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
                     </button>
-                  )}
-                  <button className="icon-btn" title={t("打开文件夹")} onClick={() => openTaskFolder(task.id)}>
-                    <Folder size={16} />
-                  </button>
-                  <button
-                    className="icon-btn icon-btn-danger"
-                    title={t("删除任务（可选是否同时删除本地文件）")}
-                    onClick={() => {
-                      askDelete([task], `删除《${task.hongguoInfo && task.hongguoInfo.series_title ? task.hongguoInfo.series_title : ''}》第 ${task.hongguoInfo ? task.hongguoInfo.vid_index : ''} 集任务`);
-                    }}
-                  >
-                    <Trash2 size={16} />
-                  </button>
+                  </div>
                 </div>
+                {expanded && (
+                  <div className="dm-group-episodes">
+                    {group.tasks.map((task) => {
+                      const isSel = selected.has(task.id);
+                      const waitingRetry = isWaitingRetry(task);
+                      const canStop = task.status === 'downloading' || task.status === 'pending' || waitingRetry;
+                      const canRetry = task.status === 'failed' || task.status === 'stopped';
+                      const pct = task.progress || 0;
+                      const episodeTitle = [episodeLabel(task), task.hongguoInfo?.ep_title || ''].filter(Boolean).join(' ');
+                      return (
+                        <div key={task.id} className={`dm-task dm-episode ${isSel ? 'selected' : ''}`} onClick={() => toggleSelect(task.id)}>
+                          <input className="dm-task-select" type="checkbox" aria-label={t(`选择 ${task.title || task.filename}`)} checked={isSel} onClick={(e) => e.stopPropagation()} onChange={() => toggleSelect(task.id)} />
+                          <div className="dm-task-body">
+                            <div className="dm-task-title">{episodeTitle || task.title || task.filename}</div>
+                            <div className="dm-task-meta">
+                              <span className={`status-tag status-${waitingRetry ? 'pending' : task.status}`}>{t(waitingRetry ? '等待重试' : STATUS_TEXT[task.status] || task.status)}</span>
+                              {waitingRetry && <span className="dm-size">{t("自动重试 ")}{t(task.sourceRetries)}/{t(task.sourceRetryLimit || 3)} · {t(new Date(task.retryAt).toLocaleTimeString(getLanguage(), { hour12: false }))}{t(" 后排队")}</span>}
+                              {task.status === 'downloading' && task.totalBytes > 0 && (
+                                <span className="dm-size">{t(fmtBytes(task.receivedBytes))} / {t(fmtBytes(task.totalBytes))}</span>
+                              )}
+                              {['failed', 'stopped'].includes(task.status) && task.error && <span className="dm-error">{t(task.error)}</span>}
+                            </div>
+                            {['downloading', 'completed'].includes(task.status) && task.qualityNotice && <div className="dm-quality-notice">{t(task.qualityNotice)}</div>}
+                            {task.nasWarning && <div className="dm-error">{t(task.nasWarning)}</div>}
+                            {task.metadataWarning && <div className="dm-error">{t(task.metadataWarning)}</div>}
+                            {(task.status === 'downloading' || task.status === 'pending') && (
+                              <div className="dm-progress">
+                                <div className="dm-progress-bar">
+                                  <div className="dm-progress-fill" style={{ width: pct + '%' }}></div>
+                                </div>
+                                <span className="dm-pct">{t(pct)}%</span>
+                              </div>
+                            )}
+                          </div>
+                          <div className="dm-task-actions" onClick={(e) => e.stopPropagation()}>
+                            {canStop && (
+                              <button className="icon-btn" title={t(waitingRetry ? '停止自动重试' : '停止')} onClick={async () => {
+                                try {
+                                  const result = await window.electronAPI.stopDownload(task.id);
+                                  if (!result?.success) throw new Error(result?.error || '停止失败');
+                                  await refresh();
+                                } catch (error) { showToast(error.message || '停止失败', 'error'); }
+                              }}>
+                                <Square size={16} />
+                              </button>
+                            )}
+                            {canRetry && (
+                              <button className="icon-btn" title={t(waitingRetry ? '手动重试（共享冷却可能延后开始）' : '重试')} onClick={async () => {
+                                try {
+                                  const result = await window.electronAPI.retryTask(task.id);
+                                  if (!result?.success) throw new Error(result?.error || '重试失败');
+                                } catch (error) { showToast(error.message || '重试失败', 'error'); }
+                              }}>
+                                <RefreshCw size={16} />
+                              </button>
+                            )}
+                            <button className="icon-btn" title={t("打开文件夹")} onClick={() => openTaskFolder(task.id)}>
+                              <Folder size={16} />
+                            </button>
+                            <button
+                              className="icon-btn icon-btn-danger"
+                              title={t("删除任务（可选是否同时删除本地文件）")}
+                              onClick={() => {
+                                askDelete([task], `删除《${task.hongguoInfo && task.hongguoInfo.series_title ? task.hongguoInfo.series_title : ''}》第 ${task.hongguoInfo ? task.hongguoInfo.vid_index : ''} 集任务`);
+                              }}
+                            >
+                              <Trash2 size={16} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             );
           })}
