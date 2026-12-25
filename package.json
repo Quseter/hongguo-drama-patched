@@ -1,6 +1,6 @@
 {
   "name": "hongguo-full",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "private": true,
   "description": "Hongguo full-feature unified project: one core, web + desktop shells, Docker Compose ready.",
   "license": "GPL-3.0",
