@@ -331,6 +331,7 @@ export function installBridge() {
   api.getDownloadTasks = (...args) => rpc('get-download-tasks', args);
   api.deleteTask = (...args) => rpc('delete-task', args);
   api.deleteTasks = (...args) => rpc('delete-tasks', args);
+  api.archiveTasks = (...args) => rpc('archive-tasks', args);
   api.deleteTaskWithFiles = (...args) => rpc('delete-task', args);
   api.deleteTasksWithFiles = (...args) => rpc('delete-tasks', args);
   api.deleteSeriesFiles = (...args) => rpc('delete-series-files', args);

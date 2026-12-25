@@ -559,7 +559,7 @@ class Storage {
         const task = this.row(id);
         if (!task || !['failed', 'cancelled', 'interrupted'].includes(task.status)) continue;
         Object.assign(task, { status: 'queued', progress: 0, error: '', updatedAt: new Date().toISOString() });
-        delete task.artifact;
+        delete task.artifact; delete task.archived; delete task.archivedAt;
         cancelOwnership(task);
         this.write(task); out.push(task);
       }
@@ -569,11 +569,11 @@ class Storage {
   }
   requeueAll() {
     return this.tx(() => {
-      const rows = this.db.prepare("SELECT data FROM tasks WHERE status IN ('failed', 'cancelled', 'interrupted') ORDER BY seq").all().map(row => JSON.parse(row.data));
+      const rows = this.db.prepare("SELECT data FROM tasks WHERE status IN ('failed', 'cancelled', 'interrupted') ORDER BY seq").all().map(row => JSON.parse(row.data)).filter(task => task.archived !== true);
       const now = new Date().toISOString();
       for (const task of rows) {
         Object.assign(task, { status: 'queued', progress: 0, error: '', updatedAt: now });
-        delete task.artifact;
+        delete task.artifact; delete task.archived; delete task.archivedAt;
         cancelOwnership(task);
         this.write(task);
       }

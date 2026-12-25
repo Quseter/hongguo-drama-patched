@@ -322,6 +322,7 @@ class Queue {
     const totalBytes = Math.max(0, Number(task.totalBytes) || 0);
     return {
       id: task.id, type: 'hongguo',
+      ...(task.archived === true ? { archived: true } : {}),
       title: `《${info.series_title || '未命名短剧'}》第${meta.season}季 ${episodeCode}${task.episodeTitle ? ' ' + task.episodeTitle : ''}`,
       filename: path.basename(this.store.relativeArtifactPath(task)),
       status,
@@ -440,7 +441,11 @@ class Queue {
               if (error.code !== 'ARTIFACT_INVALID') throw error;
               valid = false;
             }
-            if (valid) { tasks.push(existing); continue; }
+            if (valid) {
+              // Re-requesting an episode that was removed from the task list brings it back into view.
+              if (existing.archived === true) { delete existing.archived; delete existing.archivedAt; existing.updatedAt = now; this.store.write(existing); }
+              tasks.push(existing); continue;
+            }
             this.store.quarantineArtifact(existing);
             Object.assign(existing, {
               status: 'queued', progress: 0, error: '', artifact: null, updatedAt: now,
@@ -658,6 +663,30 @@ class Queue {
     }
     if (activeTouched.length) this.emit('download-queue-changed', {});
     return { success: failed === 0, count, fileCount, freed, failed };
+  }
+
+  // Hide download records from the 下载任务 tab without touching files or the records that 已下载分集 / 合并 read.
+  // Archived tasks stay in the store (seriesList, seriesEpisodes, storageUsage still see them).
+  archiveTasks(taskIds) {
+    if (!Array.isArray(taskIds) || !taskIds.length) return { success: false, count: 0, error: '没有要移除的任务' };
+    const ids = taskIds.filter(id => typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id));
+    const rows = [];
+    for (const id of ids) {
+      let task;
+      try { task = this.store.row(id); } catch { continue; }
+      if (!task || task.type !== 'download') continue;
+      if (['queued', 'running'].includes(task.status)) return { success: false, count: 0, error: '该剧还有正在下载或等待的任务，请先暂停后再移除' };
+      rows.push(task);
+    }
+    const now = new Date().toISOString();
+    let count = 0;
+    for (const task of rows) {
+      if (task.archived === true) continue;
+      Object.assign(task, { archived: true, archivedAt: now });
+      this.store.write(task);
+      count += 1;
+    }
+    return { success: true, count };
   }
 
   deleteTask(id, options = {}) {

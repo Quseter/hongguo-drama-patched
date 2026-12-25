@@ -2121,5 +2121,9 @@
   "取消当前剧的选择": "Deselect the current series",
   "选中当前剧 {0} 集，包含其他分页": "Select all {0} episodes of the current series, including other pages",
   "选中全部 {0} 集，包含其他分页": "Select all {0} episodes, including other pages",
-  "集）": " episodes)"
+  "集）": " episodes)",
+  "移除已选（": "Remove selected (",
+  "从下载任务列表移除已选任务（保留已下载分集与本地文件，仍可合并）": "Remove the selected tasks from the download list (downloaded episodes and local files are kept and can still be merged)",
+  "从下载任务列表移除（保留已下载分集与本地文件，可继续合并）": "Remove from the download list (downloaded episodes and local files are kept and can still be merged)",
+  "从下载任务列表移除已完成记录（保留已下载分集与本地文件，可继续合并）": "Remove completed records from the download list (downloaded episodes and local files are kept and can still be merged)"
 }

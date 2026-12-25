@@ -622,3 +622,49 @@ test('download task listings stay responsive while series file checks wait on sl
         fs.promises.lstat = original;
     }
 });
+
+test('archive: removing download records keeps files, downloaded library and merge usable', async t => {
+    const { store, queue } = setup(t);
+    await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }] });
+    queue.drain();
+    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
+    const ids = queue.listTasks().map(task => task.id);
+    const readAll = () => ids.map(id => fs.readFileSync(store.output(store.get(id)), 'utf8'));
+    const before = readAll();
+
+    const archived = queue.archiveTasks(ids);
+    assert.equal(archived.success, true);
+    assert.equal(archived.count, 2);
+    // Records stay (flagged archived, hidden from 下载任务) and local files are untouched.
+    const listed = queue.listTasks();
+    assert.equal(listed.length, 2);
+    assert.equal(listed.every(task => task.archived === true && task.status === 'completed'), true);
+    assert.deepEqual(readAll(), before);
+
+    // 已下载分集 / 合并整部剧 still see and use them.
+    const library = await queue.seriesList({ downloadedOnly: true });
+    assert.equal(library.length, 1);
+    assert.equal(library[0].completed, 2);
+    const started = await queue.startMerge('123', '', { compatible: false });
+    assert.equal(started.success, true);
+    queue.drain();
+    await waitFor(() => queue.mergeTasks().some(task => task.id === started.id && task.status === 'completed'));
+    assert.equal(fs.readFileSync(store.output(store.get(started.id)), 'utf8'), 'fake-video:1001fake-video:1002');
+
+    // Re-requesting an archived episode brings its record back into the task list.
+    await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }] });
+    assert.equal(queue.listTasks().some(task => task.hongguoInfo?.vid === '1001' && task.archived !== true), true);
+});
+
+test('archive: archived stopped tasks stay hidden from resumeAll', async t => {
+    const media = fakeMedia({ download: async () => { throw new Error('下载失败'); } });
+    const { queue } = setup(t, { media });
+    await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }] });
+    queue.drain();
+    await waitFor(() => queue.listTasks().some(task => task.status === 'failed'));
+    const id = queue.listTasks()[0].id;
+    assert.equal(queue.archiveTasks([id]).success, true);
+    assert.equal(queue.resumeAll().count, 0);
+    assert.equal(queue.listTasks()[0].archived, true);
+    assert.equal(queue.listTasks()[0].status, 'failed');
+});

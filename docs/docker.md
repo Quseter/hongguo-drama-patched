@@ -20,8 +20,8 @@
 `dist/` 下是一套可直接拷走部署的离线包（`linux/amd64`，约 104 MB）：
 
 ```text
-dist/hongguo-full-0.1.14-linux-amd64.tar.gz          ← docker load 用的镜像包
-dist/hongguo-full-0.1.14-linux-amd64.tar.gz.sha256   ← 校验文件
+dist/hongguo-full-0.1.15-linux-amd64.tar.gz          ← docker load 用的镜像包
+dist/hongguo-full-0.1.15-linux-amd64.tar.gz.sha256   ← 校验文件
 dist/docker-compose.yml                             ← 单文件 Compose：默认值全内联，只认本地镜像，无需源码/Dockerfile/.env
 dist/Caddyfile                                      ← 仅 https profile 需要
 ```
@@ -32,8 +32,8 @@ dist/Caddyfile                                      ← 仅 https profile 需要
 
 ```sh
 cd dist
-sha256sum -c hongguo-full-0.1.14-linux-amd64.tar.gz.sha256   # 确认传输无损
-docker load -i hongguo-full-0.1.14-linux-amd64.tar.gz        # Loaded image: hongguo-full:0.1.14
+sha256sum -c hongguo-full-0.1.15-linux-amd64.tar.gz.sha256   # 确认传输无损
+docker load -i hongguo-full-0.1.15-linux-amd64.tar.gz        # Loaded image: hongguo-full:0.1.15
 docker images hongguo-full
 
 mkdir -p downloads && sudo chown -R 1000:1000 downloads      # 默认下载目录（Linux 上必须可写）
@@ -47,7 +47,7 @@ docker compose ps                                            # 等 hongguo 变�
 
 > **令牌**：默认内联值是占位串 `CHANGE-ME-…`（42 字符，能通过服务端长度校验，仅配合默认的 `127.0.0.1` 监听勉强可用）。改成 `openssl rand -hex 32` 再起；以后要把端口改成 `0.0.0.0:3000:3000` 对外，务必先改令牌。
 >
-> 想用根目录的 `compose.yaml` 也可以：镜像标签相同（`hongguo-full:0.1.14`），`docker compose up -d` 会直接命中刚导入的本地镜像而不重新构建；只是要按下面「快速开始」在根目录准备下载目录与令牌。
+> 想用根目录的 `compose.yaml` 也可以：镜像标签相同（`hongguo-full:0.1.15`），`docker compose up -d` 会直接命中刚导入的本地镜像而不重新构建；只是要按下面「快速开始」在根目录准备下载目录与令牌。
 
 - 归档是标准 `docker save` 布局（`manifest.json` + `repositories` + 6 个 `layer.tar`）：5 层来自 `node:22-bookworm-slim`（`linux/amd64`，digest `sha256:3f85f6ebae3420802287ac84c5d8f12390b5b594d1348c23940151ea59a2e3e6`）+ 1 个应用层（`dist-react`、`server/`、`core/native/`、`axios` 生产依赖、`/usr/local/bin/{ffmpeg,ffprobe,librempeg}`、许可证、`/data` 与 `/downloads`）。
 - 镜像配置与 `Dockerfile` 一致：`USER node`、`WORKDIR /app`、`EXPOSE 3000`、`CMD ["node","server/index.cjs"]`（保留基础镜像 `docker-entrypoint.sh` 入口点）、`HEALTHCHECK` 按 `HONGGUO_ROLE` 判定、环境变量 `NODE_ENV=production / PORT=3000 / HOST=0.0.0.0 / DATA_DIR=/data / DOWNLOAD_DIR=/downloads / NODE_OPTIONS=--disable-warning=ExperimentalWarning`。
@@ -105,7 +105,7 @@ docker compose --profile https up -d
 | 下载目录 | `./downloads` → `/downloads` | `x-hongguo.volumes[1]` | 相对 compose 文件所在目录；Linux 上改成宿主机路径时同样需 `mkdir` + `chown 1000:1000` |
 | 监听地址与端口 | `127.0.0.1:3000:3000` | `services.hongguo.ports` | 容器内固定 3000；对外暴露前先改令牌 |
 | 运行用户 | `"1000:1000"` | `x-hongguo.user` | 容器进程 uid/gid，需对宿主机挂载目录可写 |
-| 镜像标签 | `hongguo-full:0.1.14` | `x-hongguo.image` | 升级时改这里 |
+| 镜像标签 | `hongguo-full:0.1.15` | `x-hongguo.image` | 升级时改这里 |
 | 播放缓存上限 | `1024` MB | `services.hongguo.environment.HONGGUO_STREAM_CACHE_MB` | 在线播放本地准备缓存，最小 32，按 LRU 淘汰，跳过正在播放 |
 | Caddy 域名 / 端口 | `localhost` / `80, 443` | `services.caddy.environment` / `ports` | 仅 `https` profile |
 
@@ -140,7 +140,7 @@ docker run --rm -v hongguo-full_hongguo-data:/data -v "$PWD:/backup" alpine \
 
 - 镜像内置 `HEALTHCHECK`：api 角色请求 `http://127.0.0.1:3000/health`（返回 `{status:"ok", role}`），worker 角色直接通过。`docker inspect --format '{{.State.Health.Status}}' <容器>`。
 - `exec format error`：构建/运行在主机的原生架构上但镜像是 amd64；在 x86_64 机器构建，或用 `docker buildx build --platform linux/amd64` 后推送镜像再拉取（compose 已固定 `platform: linux/amd64`）。
-- `No such image: hongguo-full:0.1.14`（离线版 `pull_policy: never` 直接报错）：还没导入镜像，先 `docker load -i hongguo-full-0.1.14-linux-amd64.tar.gz`，再 `docker images hongguo-full` 确认标签；或把 `x-hongguo.image` 改成实际标签。
+- `No such image: hongguo-full:0.1.15`（离线版 `pull_policy: never` 直接报错）：还没导入镜像，先 `docker load -i hongguo-full-0.1.15-linux-amd64.tar.gz`，再 `docker images hongguo-full` 确认标签；或把 `x-hongguo.image` 改成实际标签。
 - 页面一直要求输入令牌 / 403：compose 里的 `HONGGUO_TOKEN` 与你地址栏 `?token=` 不一致；改完后 `docker compose up -d` 重建容器。
 - `database is locked` / 租约异常：`/data` 放到了网络卷，换回本地卷。
 - 页面能开但下载一直 `pending`：确认 `hongguo-worker`（或 api 角色同时消费）在跑，`docker compose ps` 看 worker 是否 `Up`。
@@ -152,7 +152,7 @@ docker run --rm -v hongguo-full_hongguo-data:/data -v "$PWD:/backup" alpine \
 
 极空间 Docker 网页端没有 Compose CLI，只能「导入镜像 + 新建项目粘贴 yaml」，且有几处硬性限制，因此单独提供 `deploy/zspace/docker-compose.yml`（说明见 `deploy/zspace/README.md`）：
 
-1. 把 `dist/hongguo-full-0.1.14-linux-amd64.tar.gz` 放到 NAS 的 `个人空间/docker compose/`（与已有镜像包同目录）；在 **Docker → 镜像 → 导入** 选中它，镜像列表出现 `hongguo-full` / `0.1.14`。
+1. 把 `dist/hongguo-full-0.1.15-linux-amd64.tar.gz` 放到 NAS 的 `个人空间/docker compose/`（与已有镜像包同目录）；在 **Docker → 镜像 → 导入** 选中它，镜像列表出现 `hongguo-full` / `0.1.15`。
 2. 在 **Docker → 项目 → 新建** 粘贴 `deploy/zspace/docker-compose.yml` 全文（项目名 `hongguo-full`），部署。
 3. 打开 `http://<NAS-IP>:3003/`（极空间版默认不启用访问令牌；如需令牌，取消 compose 中 `HONGGUO_TOKEN` 注释后重新部署，并用 `?token=<HONGGUO_TOKEN>` 首次进入）。
 4. 日志持续写入 `./data/logs/app.log`（5 MB 轮转，保留 4 份），在极空间文件管理或 Docker → 项目 → 日志查看。
@@ -172,6 +172,7 @@ docker run --rm -v hongguo-full_hongguo-data:/data -v "$PWD:/backup" alpine \
 
 ## 验证状态
 
+- 2026-12-25（0.1.15）：下载管理「下载任务」页移除记录改为只归档隐藏：`Queue.archiveTasks()` 给任务记录打 `archived` 标记（不删库、不动文件），`listTasks()` 返回的视图带 `archived` 标记供前端在「下载任务」页签过滤；`seriesList()`、`seriesEpisodes()`、`storageUsage()` 与合并流程仍包含被移除的分集，「已下载分集」页签照常显示。整部剧移除、清空已完成、移除已选、单集移除都走 `archive-tasks` 通道；进行中/等待中的任务需先暂停再移除；重新下载同一集自动取消归档；`resumeAll` 跳过已归档任务。`bridge/preload.js` 与 `web/src/web-bridge.js` 暴露 `archiveTasks`；新增服务端与 UI 回归测试（移除后文件不变、分集库与合并可用、归档任务不出现在任务页签但保留在已下载分集）；`npm test` 42 项通过。
 - 2026-12-25（0.1.14）：修复播放选固定清晰度（1080p/720p）报「本集取源失败：App 多节点竞速：播放接口返回空响应…；网页：未选择允许降级到官网公开片源」。原因：上游 App 播放接口启用新版 V5 签名校验，旧 Medusa 信封（field21=377、缺设备 Token/计数器等字段）被 HTTP 200 空响应拒绝。修复：`core/native/playback-v5.js` 同步新版 V5 签名（默认 field21=369，新增 `DEVICE_TOKEN`、额外设备/环境字段与计数器），`core/native/app-source.js` 的 preload / videoDetail / buildRaceRequest 不再强制 `field21: 312`；实测 1080p App 取源约 0.8s 返回 HEVC 1080p，竞速约 0.5s；`npm test` 40 项通过。
 - 2026-12-25（0.1.13）：下载管理「下载任务」页改为按剧集合集展示：每部剧一行（剧名、已下载 N / M 集、汇总状态与进度条、重试失败、移除），点击行展开查看分集状态/进度及单集停止、重试、打开文件夹、删除；整部剧可勾选（含半选态），每页 50 部剧；渲染行数从按集数降为按剧数，减少 DOM 与进度刷新的重绘开销。新增 `check-ui-state` 合集展开/整组勾选回归用例；`npm test` 40 项通过。
 - 2026-12-25（0.1.12）：修复打开下载管理加载下载任务很慢。原因：下载管理打开即并发请求 `get-series-list`，服务端 `seriesList()` 对每集已完成分集同步 `fs.lstatSync`（极空间 NAS 挂载上数百上千个文件 stat 很慢）阻塞 Node 事件循环，导致 `get-download-tasks` 等 RPC 一起排队；同时下载管理挂载时预请求剧集库。修复：`seriesList()` / `storageUsage()` 改为异步并发 8 的 `fs.promises.lstat` + 15 秒缓存（key=task.id+updatedAt，不阻塞事件循环）；DownloadManager 打开时不再预请求 `get-series-list`，仅「合并整部剧（多选）」弹窗时加载；新增慢存储回归测试（stat 挂起时 `listTasks()` 立即返回）；`npm test` 40 项通过。

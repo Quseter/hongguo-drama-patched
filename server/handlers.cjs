@@ -253,6 +253,7 @@ function createHandlers({ settings, search, media, dataRoot, downloadRoot, versi
     handlers['pause-all'] = async () => (queue ? queue.pauseAll() : { success: true, count: 0 });
     handlers['resume-all'] = async () => (queue ? queue.resumeAll() : { success: true, count: 0 });
     handlers['delete-task'] = async (taskId, options = {}) => (queue ? queue.deleteTask(taskId, options) : { success: false, error: '下载队列未启用' });
+    handlers['archive-tasks'] = async taskIds => (queue ? queue.archiveTasks(taskIds) : { success: false, error: '下载队列未启用', count: 0 });
     handlers['delete-tasks'] = async (taskIds, options = {}) => (queue ? queue.removeTasks(taskIds, options) : { success: false, error: '下载队列未启用' });
     handlers['delete-series-files'] = async (seriesId, options = {}) => (queue ? queue.deleteSeriesFiles(seriesId, options) : { success: false, error: '下载队列未启用' });
     handlers['delete-episode-file'] = async (seriesId, vidIndex) => (queue ? queue.deleteEpisodeFile(seriesId, vidIndex) : { success: false, error: '下载队列未启用' });

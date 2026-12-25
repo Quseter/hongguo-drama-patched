@@ -2148,5 +2148,42 @@ async function mount(file, api, props = {}, storage = null) {
     } finally { ui.unmount(); }
   });
 
+  await test('download manager removes task records without touching downloaded episodes or files', async () => {
+    const makeTask = (id, seriesId, seriesTitle, index) => ({
+      id, type: 'hongguo', title: `《${seriesTitle}》第1季 S01E00${index}`, filename: `${id}.mp4`, status: 'completed', progress: 100,
+      receivedBytes: 0, totalBytes: 0, startTime: index,
+      hongguoInfo: { vid: `v${id}`, series_id: seriesId, series_title: seriesTitle, series_name: seriesTitle, season: 1, vid_index: index },
+      videoInfo: { cover: '' },
+    });
+    const archivedCalls = [], deleteCalls = [];
+    let current = [makeTask('a1', 'A', '剧甲', 1), makeTask('a2', 'A', '剧甲', 2), { ...makeTask('b1', 'B', '剧乙', 1), archived: true }];
+    const ui = await mount('DownloadManager', {
+      getDownloadTasks: async () => current,
+      getMergeTasks: async () => [],
+      getSeriesList: async () => [],
+      archiveTasks: async (ids) => {
+        archivedCalls.push(ids);
+        current = current.map(task => ids.includes(task.id) ? { ...task, archived: true } : task);
+        return { success: true, count: ids.length };
+      },
+      deleteTasksWithFiles: async (ids) => { deleteCalls.push(ids); return { success: true, count: ids.length, freed: 0 }; },
+    });
+    try {
+      await ui.flush();
+      assert.ok(ui.text().includes('共 1 部'), 'tasks tab lists only non-archived series');
+      assert.equal(ui.text().includes('剧乙'), false, 'archived series is hidden from the tasks tab');
+      ui.button('已下载分集').props.onClick();
+      ui.render();
+      assert.ok(ui.text().includes('剧乙'), 'archived series stays visible in downloaded episodes');
+      ui.button('下载任务').props.onClick();
+      ui.render();
+      ui.find(n => n.type === 'button' && typeof n.props.className === 'string' && n.props.className.includes('dm-group-remove')).props.onClick();
+      await ui.flush();
+      assert.deepEqual([...archivedCalls[0]].sort(), ['a1', 'a2'], 'group remove archives task records');
+      assert.equal(deleteCalls.length, 0, 'group remove must not delete files or remove records');
+      assert.ok(ui.text().includes('已下载分集、本地文件与合并仍可使用'), 'toast explains downloads and merge are kept');
+    } finally { ui.unmount(); }
+  });
+
   process.exitCode = failures ? 1 : 0;
 })();

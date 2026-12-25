@@ -267,7 +267,8 @@ function DownloadManager({ onNavigate, active = true }) {
       setTasks(list);
       setOrderVersion(value => value + 1);
       const ids = new Set(list.map(task => task.id));
-      setSelected(previous => new Set([...previous].filter(id => ids.has(id))));
+      const visibleIds = new Set(list.filter(task => task.archived !== true).map(task => task.id));
+      setSelected(previous => new Set([...previous].filter(id => visibleIds.has(id))));
       setFileSelected(previous => new Set([...previous].filter(id => ids.has(id))));
       setLoadError('');
     } catch (error) {
@@ -512,9 +513,27 @@ function DownloadManager({ onNavigate, active = true }) {
     });
   };
 
+  /** 从下载任务列表移除：只归档记录，不删文件、不动已下载分集，合并仍可使用 */
+  const archiveTaskList = async (list, label) => {
+    const items = (list || []).filter(Boolean);
+    if (!items.length) return;
+    const ids = items.map((t) => t.id);
+    try {
+      const res = await window.electronAPI.archiveTasks(ids);
+      if (!res?.success) throw new Error(res?.error || '移除失败，请重试');
+      setSelected((prev) => {
+        const next = new Set(prev);
+        for (const id of ids) next.delete(id);
+        return next;
+      });
+      await refresh();
+      showToast(`已从下载任务移除${label ? `（${label}）` : ''}；已下载分集、本地文件与合并仍可使用`);
+    } catch (error) { showToast(error.message || '移除失败，请重试', 'error'); }
+  };
+
   const deleteSelected = async () => {
     if (selected.size === 0) return;
-    askDelete(tasks.filter((t) => selected.has(t.id)), '删除选中任务');
+    await archiveTaskList(activeTasks.filter((t) => selected.has(t.id)), `已选 ${selected.size} 集`);
   };
   const retrySelected = async () => {
     if (selected.size === 0) return;
@@ -715,16 +734,18 @@ function DownloadManager({ onNavigate, active = true }) {
   const clearCompleted = async () => {
     const done = scopedTasks.filter((t) => t.status === 'completed');
     if (done.length === 0) return;
-    askDelete(done, '清空已完成任务');
+    await archiveTaskList(done, `已完成的 ${done.length} 集`);
   };
 
   // Progress updates change row values, not the established series/episode order.
   const taskById = useMemo(() => new Map(tasks.map(task => [task.id, task])), [tasks]);
   taskIndex.current = taskById;
-  const taskGroups = useMemo(() => buildTaskGroups(tasks), [tasks, orderVersion]);
+  // Tasks removed from the 下载任务 tab stay in `tasks` for 已下载分集 / merge; the tasks tab only shows active records.
+  const activeTasks = useMemo(() => tasks.filter(task => task.archived !== true), [tasks]);
+  const taskGroups = useMemo(() => buildTaskGroups(activeTasks), [activeTasks, orderVersion]);
   const seriesOptions = useMemo(() => {
     const groups = new Map();
-    for (const task of tasks) {
+    for (const task of activeTasks) {
       const key = seriesKey(task);
       const group = groups.get(key) || { key, label:seriesLabel(task), count:0, waiting:0, failed:0 };
       group.count++;
@@ -734,10 +755,10 @@ function DownloadManager({ onNavigate, active = true }) {
     }
     return [...groups.values()].sort((a, b) =>
       a.label.localeCompare(b.label, 'zh-CN', { numeric:true }));
-  }, [tasks]);
+  }, [activeTasks]);
   const activeFilter = seriesOptions.some(option => option.key === seriesFilter) ? seriesFilter : '';
   const scopedTasks = useMemo(() => activeFilter
-    ? tasks.filter(task => seriesKey(task) === activeFilter) : tasks, [tasks, activeFilter]);
+    ? activeTasks.filter(task => seriesKey(task) === activeFilter) : activeTasks, [activeTasks, activeFilter]);
   const scopedGroups = useMemo(() => activeFilter
     ? taskGroups.filter(group => group.key === activeFilter) : taskGroups, [taskGroups, activeFilter]);
   const allSelected = scopedTasks.length > 0 && scopedTasks.every(task => selected.has(task.id));
@@ -811,8 +832,8 @@ function DownloadManager({ onNavigate, active = true }) {
 
   // 与主进程 pauseAllTasks 一致；按钮始终控制所有剧，不受当前筛选影响。
   const pausableCount = useMemo(
-    () => tasks.filter((t) => ['pending', 'downloading'].includes(t.status) || t.status === 'failed' && t.retryAt).length,
-    [tasks]
+    () => activeTasks.filter((t) => ['pending', 'downloading'].includes(t.status) || t.status === 'failed' && t.retryAt).length,
+    [activeTasks]
   );
 
   // 已选中项里真正可重试的数量
@@ -851,7 +872,7 @@ function DownloadManager({ onNavigate, active = true }) {
         <button
           className="btn btn-primary"
           onClick={resumeAll}
-          disabled={!tasks.some(task => ['stopped', 'failed', 'pending'].includes(task.status))}
+          disabled={!activeTasks.some(task => ['stopped', 'failed', 'pending'].includes(task.status))}
           title={t("全部开始：把所有剧中等待中 / 已停止 / 失败的任务排队开跑")}
         >
           <Play size={15} />{t("全部开始")}</button>
@@ -937,7 +958,7 @@ function DownloadManager({ onNavigate, active = true }) {
         <button className="btn btn-outline" onClick={retrySelected} disabled={retryableSelectedCount === 0}>
           <RefreshCw size={15} />{t("重试选中 (")}{t(retryableSelectedCount)})
         </button>
-        <button className="btn btn-outline" onClick={clearCompleted} disabled={completedCount === 0}>
+        <button className="btn btn-outline" onClick={clearCompleted} disabled={completedCount === 0} title={t("从下载任务列表移除已完成记录（保留已下载分集与本地文件，可继续合并）")}>
           <X size={15} />{t("清空已完成")}</button>
         <button className="btn btn-outline" onClick={clearSelection} disabled={selected.size === 0}>{t("取消选择")}</button>
         <button
@@ -1178,8 +1199,8 @@ function DownloadManager({ onNavigate, active = true }) {
             <CheckSquare size={15} />{t(allSelected ? '取消全选' : '全选')}
           </button>
           <button className="btn btn-outline btn-sm" onClick={deleteSelected} disabled={selected.size === 0}
-            title={t("删除所有分页中已选的任务，确认时可选择是否同时删除本地文件")}>
-            <Trash2 size={15} />{t("删除已选（")}{t(selected.size)}{t("集）")}</button>
+            title={t("从下载任务列表移除已选任务（保留已下载分集与本地文件，仍可合并）")}>
+            <Trash2 size={15} />{t("移除已选（")}{t(selected.size)}{t("集）")}</button>
           <span>{t("共 {0} 部", [scopedGroups.length])}{t(" · 共 {1} 集", [scopedTasks.length])}{t(" · 当前 {0}-{1} 部", [scopedGroups.length ? (currentGroupPage - 1) * GROUP_PAGE_SIZE + 1 : 0, Math.min(currentGroupPage * GROUP_PAGE_SIZE, scopedGroups.length)])}{selected.size > 0 ? ` · 已选 ${selected.size} 集（跨页保留）` : ''}</span>
         </div>
         <nav aria-label={t("下载任务分页")}>
@@ -1245,7 +1266,7 @@ function DownloadManager({ onNavigate, active = true }) {
                         <RefreshCw size={14} />{t("重试失败")}
                       </button>
                     )}
-                    <button type="button" className="btn btn-outline btn-sm dm-group-remove" title={t("移除该剧全部下载任务")} onClick={() => askDelete(group.tasks, `移除《${group.title}》全部 ${group.total} 集任务`)}>
+                    <button type="button" className="btn btn-outline btn-sm dm-group-remove" title={t("从下载任务列表移除（保留已下载分集与本地文件，可继续合并）")} onClick={() => archiveTaskList(group.tasks, `《${group.title}》${group.total} 集`)}>
                       {t("移除")}
                     </button>
                     <button
@@ -1321,10 +1342,8 @@ function DownloadManager({ onNavigate, active = true }) {
                             </button>
                             <button
                               className="icon-btn icon-btn-danger"
-                              title={t("删除任务（可选是否同时删除本地文件）")}
-                              onClick={() => {
-                                askDelete([task], `删除《${task.hongguoInfo && task.hongguoInfo.series_title ? task.hongguoInfo.series_title : ''}》第 ${task.hongguoInfo ? task.hongguoInfo.vid_index : ''} 集任务`);
-                              }}
+                              title={t("从下载任务列表移除（保留已下载分集与本地文件，可继续合并）")}
+                              onClick={() => archiveTaskList([task], `《${task.hongguoInfo && task.hongguoInfo.series_title ? task.hongguoInfo.series_title : ''}》第 ${task.hongguoInfo ? task.hongguoInfo.vid_index : ''} 集`)}
                             >
                               <Trash2 size={16} />
                             </button>
