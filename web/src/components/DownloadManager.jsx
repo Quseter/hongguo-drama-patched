@@ -557,6 +557,9 @@ function DownloadManager({ onNavigate, active = true }) {
     if (!Array.isArray(preset)) {
       setMergePicking(true);
       try { await loadSeriesList(true); } catch (_) {} finally { setMergePicking(false); }
+    } else {
+      // Preset picks (from 已下载分集) still fill the picker list in the background.
+      loadSeriesList(true).catch(() => {});
     }
   };
 
@@ -816,6 +819,23 @@ function DownloadManager({ onNavigate, active = true }) {
     completed: Number(series.completed) || 0,
     total: Number(series.total) || 0,
   })), [seriesList]);
+  // 合并整部剧 only offers series whose recorded episodes are all downloaded (no queued/downloading/failed leftovers).
+  const mergePoolList = useMemo(
+    () => mergeChoiceList.filter(row => row.total > 0 && row.completed >= row.total),
+    [mergeChoiceList],
+  );
+  const mergePoolAllSelected = mergePoolList.length > 0
+    && mergePoolList.every(row => mergeSelection.some(item => String(item.seriesId) === row.seriesId));
+  const selectAllMergePicks = () => setMergeSelection((prev) => {
+    const picked = new Set(prev.map(item => String(item.seriesId)));
+    const next = [...prev];
+    for (const row of mergePoolList) {
+      if (picked.has(row.seriesId)) continue;
+      picked.add(row.seriesId);
+      next.push({ seriesId: row.seriesId, seriesTitle: row.seriesTitle, seriesName: row.seriesName, season: row.season });
+    }
+    return next;
+  });
 
   const { activeCount, completedCount, retryingCount, failedTasks } = useMemo(() => {
     let activeTotal = 0, completedTotal = 0, retryingTotal = 0;
@@ -1370,70 +1390,73 @@ function DownloadManager({ onNavigate, active = true }) {
       {mergeAsk && (
         <div className="player-confirm-mask" onClick={() => closeMergeDialog()}>
           <div className="player-confirm dm-merge-dialog" role="dialog" aria-modal="true" aria-label={t('合并导出')} tabIndex={-1} onClick={(e) => e.stopPropagation()}>
-            <div className="player-confirm-title" style={{ color: 'var(--accent)' }}>
-              <Layers size={17} />{t("合并整部剧（多选）")}</div>
+            <div className="player-confirm-title dm-merge-title">
+              <Layers size={18} />{t("合并整部剧（多选）")}</div>
             <div className="player-confirm-msg">
-              <p>{t("勾选多部剧并调整顺序，按队列依次合并，每部剧输出一个 mp4（合集版/剧名/剧名S01E<季号>.mp4）。未下载的分集不会自动补齐。")}</p>
-              <div className="dm-merge-picked">
-                <div className="dm-merge-section-title">{t("合并顺序（共 {0} 部）", [mergeSelection.length])}</div>
-                {mergeSelection.length === 0 ? (
-                  <p className="dm-merge-empty">{t("还没有选择要合并的短剧，请在下方勾选。")}</p>
-                ) : (
-                  <ol className="dm-merge-queue">
-                    {mergeSelection.map((item, index) => {
-                      const series = mergeChoiceList.find(row => row.seriesId === String(item.seriesId));
-                      const epCount = Array.isArray(item.taskIds) ? item.taskIds.length : (series?.completed || 0);
-                      return (
-                        <li key={item.seriesId} className="dm-merge-queue-row">
-                          <span className="dm-merge-order">{index + 1}</span>
-                          <span className="dm-merge-name">《{item.seriesName || series?.seriesName || item.seriesTitle || item.seriesId}》第{Number(item.season) || 1}季</span>
-                          <span className="dm-merge-meta">{t("已下载 {0} 集", [epCount])}</span>
-                          <span className="dm-merge-order-actions">
-                            <button type="button" className="icon-btn" disabled={index === 0} title={t("上移")} onClick={() => moveMergePick(index, -1)}>↑</button>
-                            <button type="button" className="icon-btn" disabled={index === mergeSelection.length - 1} title={t("下移")} onClick={() => moveMergePick(index, 1)}>↓</button>
-                            <button type="button" className="icon-btn icon-btn-danger" title={t("移除")} onClick={() => removeMergePick(item.seriesId)}><X size={14} /></button>
-                          </span>
-                        </li>
-                      );
-                    })}
-                  </ol>
-                )}
-              </div>
-              <div className="dm-merge-pool">
-                <div className="dm-merge-section-title">{t("选择要合并的短剧")}</div>
-                {mergePicking ? <p className="dm-merge-empty">{t("正在读取已下载的短剧…")}</p> : mergeChoiceList.length === 0 ? (
-                  <p className="dm-merge-empty">{t("还没有已下载完成的分集，请先下载。")}</p>
-                ) : (
-                  <div className="dm-merge-pool-list">
-                    {mergeChoiceList.map((row) => {
-                      const checked = mergeSelection.some(item => String(item.seriesId) === row.seriesId);
-                      return (
-                        <label key={row.seriesId} className={`dm-merge-pool-row ${checked ? 'checked' : ''}`}>
-                          <input type="checkbox" checked={checked} onChange={() => toggleMergePick({ series_id: row.seriesId, series_title: row.seriesTitle, series_name: row.seriesName, season: row.season })} />
-                          <span className="dm-merge-name">《{row.seriesName || row.seriesTitle}》第{row.season}季</span>
-                          <span className="dm-merge-meta">{t("已下载 {0} / {1} 集", [row.completed, row.total])}</span>
-                        </label>
-                      );
-                    })}
+              <p className="dm-merge-desc">{t("勾选要合并的剧，按右侧队列顺序依次合并；同一时刻只合并一部，前一部完成后自动开始下一部。每部各自输出一个 mp4 到剧根目录，未下载的分集不会自动补全。")}</p>
+              <div className="dm-merge-columns">
+                <section className="dm-merge-panel dm-merge-pool">
+                  <div className="dm-merge-panel-title">{t("选择剧集（{0}）", [mergePoolList.length])}</div>
+                  {mergePicking ? <p className="dm-merge-empty">{t("正在读取已下载的短剧…")}</p> : mergePoolList.length === 0 ? (
+                    <p className="dm-merge-empty">{t("还没有全部下载完成的短剧，请等待下载完成后再合并。")}</p>
+                  ) : (
+                    <div className="dm-merge-pool-list">
+                      {mergePoolList.map((row) => {
+                        const checked = mergeSelection.some(item => String(item.seriesId) === row.seriesId);
+                        return (
+                          <label key={row.seriesId} className={`dm-merge-pool-row ${checked ? 'checked' : ''}`}>
+                            <input type="checkbox" checked={checked} onChange={() => toggleMergePick({ series_id: row.seriesId, series_title: row.seriesTitle, series_name: row.seriesName, season: row.season })} />
+                            <span className="dm-merge-pool-name">{row.seriesName || row.seriesTitle} 第{String(row.season).padStart(2, '0')}季</span>
+                            <span className="dm-merge-pool-count">{t("{0} 集", [row.completed])}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <div className="dm-merge-pool-actions">
+                    <button type="button" className="btn btn-outline btn-sm" disabled={!mergePoolList.length || mergePoolAllSelected} onClick={selectAllMergePicks}>{t("全选")}</button>
+                    <button type="button" className="btn btn-outline btn-sm" disabled={mergeSelection.length === 0} onClick={() => setMergeSelection([])}>{t("清空")}</button>
                   </div>
-                )}
+                </section>
+                <section className="dm-merge-panel dm-merge-picked">
+                  <div className="dm-merge-panel-title">{t("合并队列（按此顺序）")}</div>
+                  {mergeSelection.length === 0 ? (
+                    <p className="dm-merge-empty">{t("尚未勾选剧集")}</p>
+                  ) : (
+                    <ol className="dm-merge-queue">
+                      {mergeSelection.map((item, index) => {
+                        const series = mergeChoiceList.find(row => row.seriesId === String(item.seriesId));
+                        const epCount = Array.isArray(item.taskIds) ? item.taskIds.length : (series?.completed || 0);
+                        return (
+                          <li key={item.seriesId} className="dm-merge-queue-row">
+                            <span className="dm-merge-order">{index + 1}</span>
+                            <span className="dm-merge-name">{item.seriesName || series?.seriesName || item.seriesTitle || item.seriesId} 第{String(Number(item.season) || 1).padStart(2, '0')}季</span>
+                            <span className="dm-merge-meta">{t("已下载 {0} 集", [epCount])}</span>
+                            <span className="dm-merge-order-actions">
+                              <button type="button" className="icon-btn" disabled={index === 0} title={t("上移")} onClick={() => moveMergePick(index, -1)}>↑</button>
+                              <button type="button" className="icon-btn" disabled={index === mergeSelection.length - 1} title={t("下移")} onClick={() => moveMergePick(index, 1)}>↓</button>
+                              <button type="button" className="icon-btn icon-btn-danger" title={t("移除")} onClick={() => removeMergePick(item.seriesId)}><X size={14} /></button>
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ol>
+                  )}
+                </section>
               </div>
-              <p><b>{t("高质量分辨率合并")}</b>{t("：逐集检查实际文件，全部达到1080P才能开始；有低清分集请选快速或兼容合并。")}</p>
-              <p><b>{t("快速合并")}</b>{t("：优先无损拼接，保留每段原分辨率，部分设备可能不兼容。")}</p>
-              <p><b>{t("兼容合并")}</b>{t("：必要时转为H.264/AAC，仍保留每段原分辨率，处理较慢；重编码会有轻微画质损失，仅在设备无法播放时使用。")}</p>
-              <p>{t("三种方式都保留原文件，只合并已下载分集，不自动补齐，也不会把低清变成真高清。")}</p>
-              <label className="dm-confirm-check">
+              <p className="dm-merge-note">{t("合并方式都保留原文件，只合并已下载分集，不自动补全，也不会把低清变成高清。")}</p>
+              <label className="dm-confirm-check dm-merge-delete">
                 <input type="checkbox" checked={mergeDeleteSources} onChange={event => setMergeDeleteSources(event.target.checked)} />
                 <span>{t("合并成功后删除已合并分集")}</span>
               </label>
-              <p>{t("开启后会永久删除本次已合并的分集视频和下载记录；合并失败、取消或输出未成功时不会删除。")}</p>
+              <p className="dm-merge-hint">{t("开启后会永久删除本次已合并的分集视频和下载记录；合并失败、取消或输出未成功时不会删除。")}</p>
               {mergeError && <p className="alert-error" role="alert">{t(mergeError)}</p>}
             </div>
-            <div className="player-confirm-foot">
-              <button className="btn btn-outline" onClick={() => doMerge(false, true)} disabled={merging || mergeSelection.length === 0}>{t("高质量分辨率合并")}</button>
+            <div className="player-confirm-foot dm-merge-foot">
+              <button className="btn btn-outline" title={t("逐集检查实际文件，全部达到1080P才能开始；有低清分集请选快速或兼容合并。")} onClick={() => doMerge(false, true)} disabled={merging || mergeSelection.length === 0}>{t("高质量分辨率合并")}</button>
               <button className="btn btn-outline" onClick={() => closeMergeDialog()} disabled={merging}>{t("取消")}</button>
-              <button className="btn btn-outline" onClick={() => doMerge(true)} disabled={merging || mergeSelection.length === 0}>{t("兼容合并（H.264）")}</button>
-              <button className="btn btn-primary" onClick={() => doMerge(false)} disabled={merging || mergeSelection.length === 0}>
+              <button className="btn btn-outline" title={t("必要时转为H.264/AAC，仍保留每段原分辨率，处理较慢；重编码会有轻微画质损失，仅在设备无法播放时使用。")} onClick={() => doMerge(true)} disabled={merging || mergeSelection.length === 0}>{t("兼容合并（H.264）")}</button>
+              <button className="btn btn-primary" title={t("优先无损拼接，保留每段原分辨率，部分设备可能不兼容。")} onClick={() => doMerge(false)} disabled={merging || mergeSelection.length === 0}>
                 {mergeSelection.length > 1 ? t("按顺序合并（{0} 部）", [mergeSelection.length]) : t("智能快速合并")}
               </button>
             </div>

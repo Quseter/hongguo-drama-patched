@@ -1,8 +1,8 @@
 # 红果短剧统一版（Hongguo Full）—— 极空间 x86 NAS 专用（Z423 实测布局）
 #
-# 配套镜像：hongguo-full:0.1.15
-#   镜像包 hongguo-full-0.1.15-linux-amd64.tar.gz 已放在 NAS 的「个人空间 / docker compose」目录，
-#   先在 极空间 Docker → 镜像 → 导入 里选中它，镜像列表出现 hongguo-full / 0.1.15 后再部署本项目。
+# 配套镜像：hongguo-full:0.1.16
+#   镜像包 hongguo-full-0.1.16-linux-amd64.tar.gz 已放在 NAS 的「个人空间 / docker compose」目录，
+#   先在 极空间 Docker → 镜像 → 导入 里选中它，镜像列表出现 hongguo-full / 0.1.16 后再部署本项目。
 #
 # 极空间用法：Docker → 项目 → 新建（项目名 hongguo-full）→ 粘贴本文件全部内容 → 部署
 # 部署后访问：http://<NAS-IP>:3003/（默认不启用访问令牌，局域网直接打开）
@@ -18,7 +18,7 @@
 #      （如需重新启用，取消下面 HONGGUO_TOKEN 的注释并填 32~256 位随机串，如 openssl rand -hex 32）
 services:
   hongguo:
-    image: hongguo-full:0.1.15
+    image: hongguo-full:0.1.16
     container_name: 2_hongguo-drama-full
     platform: linux/amd64
     user: "0:0"

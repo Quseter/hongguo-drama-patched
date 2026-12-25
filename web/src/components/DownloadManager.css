@@ -580,3 +580,29 @@
   .dm-group-episodes { margin-left: 8px; }
   .dm-group-remove, .dm-group-retry { padding: 0 9px; }
 }
+
+/* 合并整部剧（多选）：左右双栏（左：选择剧集；右：合并队列） */
+.dm-merge-dialog { width: min(880px, 96vw); max-height: 90vh; overflow: auto; padding: 24px 26px 22px; }
+.dm-merge-title { color: var(--accent); font-size: 18px; font-weight: 700; gap: 8px; }
+.dm-merge-desc { margin: 0 0 14px; color: var(--text-secondary); font-size: 13px; line-height: 1.7; }
+.dm-merge-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; align-items: stretch; }
+.dm-merge-columns .dm-merge-panel { display: flex; flex-direction: column; margin: 0; padding: 12px; min-height: 340px; max-height: 44vh; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-inset); }
+.dm-merge-panel-title { flex-shrink: 0; margin: 0 0 8px; font-size: 14px; font-weight: 700; color: var(--text-primary); }
+.dm-merge-pool-list { flex: 1; min-height: 0; max-height: none; overflow: auto; padding-right: 2px; gap: 2px; }
+.dm-merge-pool-row { flex-shrink: 0; gap: 9px; padding: 8px 6px; border-radius: 8px; }
+.dm-merge-pool-row input { width: 15px; height: 15px; }
+.dm-merge-pool-name { font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dm-merge-pool-count { margin-left: auto; color: var(--text-tertiary); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.dm-merge-pool-actions { flex-shrink: 0; display: flex; gap: 8px; padding-top: 10px; margin-top: 8px; border-top: 1px solid var(--border); }
+.dm-merge-picked .dm-merge-empty { flex: 1; margin: 2px 0; color: var(--text-tertiary); font-size: 13px; }
+.dm-merge-picked .dm-merge-queue { flex: 1; min-height: 0; overflow: auto; }
+.dm-merge-picked .dm-merge-queue-row { border: 1px solid var(--border); padding: 8px 8px; }
+.dm-merge-note { margin: 14px 0 10px; color: var(--text-secondary); font-size: 12.5px; }
+.dm-merge-delete { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-inset); }
+.dm-merge-hint { margin: 0; color: var(--text-tertiary); font-size: 12px; }
+.dm-merge-foot { margin-top: 16px; }
+@media (max-width: 680px) {
+  .dm-merge-dialog { padding: 18px 16px 16px; }
+  .dm-merge-columns { grid-template-columns: 1fr; }
+  .dm-merge-columns .dm-merge-panel { min-height: 170px; max-height: 30vh; }
+}
