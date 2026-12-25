@@ -2185,7 +2185,7 @@ async function mount(file, api, props = {}, storage = null) {
     } finally { ui.unmount(); }
   });
 
-  await test('merge dialog lists only fully downloaded series in a two-column picker', async () => {
+  await test('merge dialog lists downloading and queued series alongside finished ones in a two-column picker', async () => {
     const makeTask = (id, seriesId, seriesTitle, index, extra = {}) => ({
       id, type: 'hongguo', title: `${seriesTitle} S01E00${index}`, filename: `${id}.mp4`, status: 'completed', progress: 100,
       receivedBytes: 0, totalBytes: 0, startTime: index,
@@ -2195,10 +2195,13 @@ async function mount(file, api, props = {}, storage = null) {
     const tasks = [
       makeTask('a1', 'A', '剧甲', 1), makeTask('a2', 'A', '剧甲', 2),
       makeTask('b1', 'B', '剧乙', 1, { status: 'downloading', progress: 40 }),
+      makeTask('c1', 'C', '剧丙', 1, { status: 'pending', progress: 0 }),
+      makeTask('c2', 'C', '剧丙', 2, { status: 'pending', progress: 0 }),
     ];
     const series = [
-      { series_id: 'A', series_title: '剧甲', series_name: '剧甲', season: 1, completed: 2, total: 2, episodes: [] },
       { series_id: 'B', series_title: '剧乙', series_name: '剧乙', season: 1, completed: 0, total: 1, episodes: [] },
+      { series_id: 'A', series_title: '剧甲', series_name: '剧甲', season: 1, completed: 2, total: 2, episodes: [] },
+      { series_id: 'C', series_title: '剧丙', series_name: '剧丙', season: 1, completed: 0, total: 2, episodes: [] },
     ];
     const ui = await mount('DownloadManager', {
       getDownloadTasks: async () => tasks,
@@ -2207,23 +2210,27 @@ async function mount(file, api, props = {}, storage = null) {
     });
     try {
       await ui.flush();
+      // The tasks tab itself lists finished, downloading and queued series as the same kind of group row.
+      assert.ok(ui.text().includes('共 3 部'), 'downloading and queued series show in the tasks tab');
       ui.button('合并整部剧（多选）').props.onClick();
       await ui.flush();
       const dialog = () => ui.nodes().find(n => typeof n.props.className === 'string' && n.props.className.includes('dm-merge-dialog'));
       const poolRows = () => ui.nodes().filter(n => typeof n.props.className === 'string' && n.props.className.includes('dm-merge-pool-row'));
       const textOf = n => typeof n === 'string' || typeof n === 'number' ? String(n) : (n?.children || []).map(textOf).join('');
       const dialogText = () => textOf(dialog());
-      assert.ok(dialogText().includes('选择剧集（1）'), 'pool count only includes fully downloaded series');
+      assert.ok(dialogText().includes('选择剧集（3）'), 'picker lists all series with download records');
       assert.ok(dialogText().includes('合并队列（按此顺序）'), 'right column is the merge queue');
       assert.ok(dialogText().includes('尚未勾选剧集'));
-      assert.equal(poolRows().length, 1, 'downloading or queued series are excluded from the merge pool');
-      assert.ok(textOf(poolRows()[0]).includes('剧甲 第01季'));
-      assert.equal(textOf(poolRows()[0]).includes('剧乙'), false);
-      assert.ok(textOf(poolRows()[0]).includes('2 集'), 'row shows the downloaded episode count');
+      assert.equal(poolRows().length, 3, 'downloading and queued series are listed like finished ones');
+      const rowTexts = poolRows().map(textOf);
+      assert.ok(rowTexts.some(text => text.includes('剧甲 第01季') && text.includes('2 集')));
+      assert.ok(rowTexts.some(text => text.includes('剧乙 第01季') && text.includes('1 集')), 'downloading series row shows its episode count');
+      assert.ok(rowTexts.some(text => text.includes('剧丙 第01季') && text.includes('2 集')), 'queued series row shows its episode count');
       ui.nodes().find(n => n.type === 'button' && n.children?.length === 1 && n.children[0] === '全选').props.onClick();
       ui.render();
       assert.ok(!dialogText().includes('尚未勾选剧集'), 'select-all fills the queue');
-      assert.ok(dialogText().includes('剧甲 第01季'));
+      assert.ok(dialogText().includes('已下载 2 集'), 'finished series queue meta');
+      assert.ok(dialogText().includes('已下载 0 / 1 集'), 'downloading series queue meta shows progress');
       ui.nodes().find(n => n.type === 'button' && n.children?.length === 1 && n.children[0] === '清空').props.onClick();
       ui.render();
       assert.ok(dialogText().includes('尚未勾选剧集'), 'clear empties the queue');

@@ -1,10 +1,10 @@
-# 极空间（ZOS / x86 NAS）部署说明 —— 红果短剧统一版 hongguo-full 0.1.16
+# 极空间（ZOS / x86 NAS）部署说明 —— 红果短剧统一版 hongguo-full 0.1.17
 
 ## 目录约定
 
 | 用途 | NAS 路径（文件管理里看到的位置） | 说明 |
 | --- | --- | --- |
-| 镜像包 | `/nvme17/my/data/docker compose/hongguo-full-0.1.16-linux-amd64.tar.gz` | 与已有的 moviepilot、hongguo-web 镜像包放一起 |
+| 镜像包 | `/nvme17/my/data/docker compose/hongguo-full-0.1.17-linux-amd64.tar.gz` | 与已有的 moviepilot、hongguo-web 镜像包放一起 |
 | 项目文件 | `/nvme17/my/data/appData/hongguo-full/docker-compose.yml` | 极空间「Docker → 项目」以项目名建目录 |
 | 数据 | 项目目录下 `./data`（`/nvme17/my/data/appData/hongguo-full/data`） | tasks.db、settings.json、playback.json、account.key、播放缓存 |
 | 日志 | 项目目录下 `./data/logs/app.log`（`/nvme17/my/data/appData/hongguo-full/data/logs`） | 0.1.1 起持续落盘，单文件 5 MB，保留 `app.log.1`~`app.log.4` |
@@ -13,11 +13,11 @@
 
 ## 部署步骤（极空间客户端 / 网页端）
 
-1. **导入镜像**：Docker → 镜像 → 导入（本地镜像文件）→ 选 `docker compose/hongguo-full-0.1.16-linux-amd64.tar.gz` → 等待解析完成。
-   导入后镜像列表应出现 `hongguo-full`，标签 `0.1.16`（大小约 250 MB）。
+1. **导入镜像**：Docker → 镜像 → 导入（本地镜像文件）→ 选 `docker compose/hongguo-full-0.1.17-linux-amd64.tar.gz` → 等待解析完成。
+   导入后镜像列表应出现 `hongguo-full`，标签 `0.1.17`（大小约 250 MB）。
 2. **新建项目**：Docker → 项目 → 新建 → 项目名 `hongguo-full` → 把 `deploy/zspace/docker-compose.yml` 的全部内容粘进去 → 部署。
    - 若界面支持「选择目录 / 导入 compose 文件」，直接选 `/nvme17/my/data/appData/hongguo-full`。
-   - 若此前已建过 `hongguo-full` 项目：把 compose 里的 `image:` 改成 `hongguo-full:0.1.16`，删掉 `HONGGUO_TOKEN` 那一行（或按注释重新填），重新部署。
+   - 若此前已建过 `hongguo-full` 项目：把 compose 里的 `image:` 改成 `hongguo-full:0.1.17`，删掉 `HONGGUO_TOKEN` 那一行（或按注释重新填），重新部署。
 3. **访问**：`http://<NAS-IP>:3003/`
    - 本机 NAS IP 为 `192.168.31.207`（可在 系统设置 → 网络 查看）。
    - 0.1.1 起默认不启用访问令牌，打开即可使用。**任何能访问 3003 端口的设备都能操作**，仅建议在可信局域网使用；需要门禁时在 compose 里取消 `HONGGUO_TOKEN` 注释并填 32~256 位随机串（`openssl rand -hex 32`），然后重新部署，访问时用 `?token=<该令牌>` 首次进入。
@@ -42,6 +42,12 @@
 | YAML 写法 | 锚点 + 行内列表 | 全部展开、块列表，避免网页粘贴被改写 |
 
 其余安全项保持一致：`read_only` 根文件系统、`/tmp` tmpfs、`cap_drop: [ALL]`、`no-new-privileges`、`init`、`stop_grace_period: 45s`。
+
+## 0.1.17 修正（合并整部剧列表包含正在下载与排队的剧集）
+
+- 修正 0.1.16 的过滤：`合并整部剧（多选）` 左栏「选择剧集」现在列出下载任务里**所有剧集**——已下载完成、正在下载和排队等待的剧都会出现，展示方式与已完成剧集一致（「剧名 第NN季」+「N 集」，N 为该剧已登记的分集总数，与截图一致），按剧名/季号排序。
+- 右栏「合并队列」里未全部下载完的剧会显示「已下载 x / y 集」，已完成剧显示「已下载 y 集」。合并时仍只合并已经下载完成的分集（未下载的不自动补全），列表行悬停可看到已下载/总数。
+- 「下载任务」页签本身持续按剧集分组展示全部剧（已完成、正在下载、排队等待同样一行展示，带状态标签与进度条）；新增 UI 回归测试覆盖下载中/排队剧集在任务页签与合并弹窗中的展示；`npm test` 42 项通过。
 
 ## 0.1.16 优化（合并整部剧（多选）改为左右双栏，只列出全部下载完成的剧集）
 
