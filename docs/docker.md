@@ -20,8 +20,8 @@
 `dist/` 下是一套可直接拷走部署的离线包（`linux/amd64`，约 104 MB）：
 
 ```text
-dist/hongguo-full-0.1.17-linux-amd64.tar.gz          ← docker load 用的镜像包
-dist/hongguo-full-0.1.17-linux-amd64.tar.gz.sha256   ← 校验文件
+dist/hongguo-full-0.1.18-linux-amd64.tar.gz          ← docker load 用的镜像包
+dist/hongguo-full-0.1.18-linux-amd64.tar.gz.sha256   ← 校验文件
 dist/docker-compose.yml                             ← 单文件 Compose：默认值全内联，只认本地镜像，无需源码/Dockerfile/.env
 dist/Caddyfile                                      ← 仅 https profile 需要
 ```
@@ -32,8 +32,8 @@ dist/Caddyfile                                      ← 仅 https profile 需要
 
 ```sh
 cd dist
-sha256sum -c hongguo-full-0.1.17-linux-amd64.tar.gz.sha256   # 确认传输无损
-docker load -i hongguo-full-0.1.17-linux-amd64.tar.gz        # Loaded image: hongguo-full:0.1.17
+sha256sum -c hongguo-full-0.1.18-linux-amd64.tar.gz.sha256   # 确认传输无损
+docker load -i hongguo-full-0.1.18-linux-amd64.tar.gz        # Loaded image: hongguo-full:0.1.18
 docker images hongguo-full
 
 mkdir -p downloads && sudo chown -R 1000:1000 downloads      # 默认下载目录（Linux 上必须可写）
@@ -47,7 +47,7 @@ docker compose ps                                            # 等 hongguo 变�
 
 > **令牌**：默认内联值是占位串 `CHANGE-ME-…`（42 字符，能通过服务端长度校验，仅配合默认的 `127.0.0.1` 监听勉强可用）。改成 `openssl rand -hex 32` 再起；以后要把端口改成 `0.0.0.0:3000:3000` 对外，务必先改令牌。
 >
-> 想用根目录的 `compose.yaml` 也可以：镜像标签相同（`hongguo-full:0.1.17`），`docker compose up -d` 会直接命中刚导入的本地镜像而不重新构建；只是要按下面「快速开始」在根目录准备下载目录与令牌。
+> 想用根目录的 `compose.yaml` 也可以：镜像标签相同（`hongguo-full:0.1.18`），`docker compose up -d` 会直接命中刚导入的本地镜像而不重新构建；只是要按下面「快速开始」在根目录准备下载目录与令牌。
 
 - 归档是标准 `docker save` 布局（`manifest.json` + `repositories` + 6 个 `layer.tar`）：5 层来自 `node:22-bookworm-slim`（`linux/amd64`，digest `sha256:3f85f6ebae3420802287ac84c5d8f12390b5b594d1348c23940151ea59a2e3e6`）+ 1 个应用层（`dist-react`、`server/`、`core/native/`、`axios` 生产依赖、`/usr/local/bin/{ffmpeg,ffprobe,librempeg}`、许可证、`/data` 与 `/downloads`）。
 - 镜像配置与 `Dockerfile` 一致：`USER node`、`WORKDIR /app`、`EXPOSE 3000`、`CMD ["node","server/index.cjs"]`（保留基础镜像 `docker-entrypoint.sh` 入口点）、`HEALTHCHECK` 按 `HONGGUO_ROLE` 判定、环境变量 `NODE_ENV=production / PORT=3000 / HOST=0.0.0.0 / DATA_DIR=/data / DOWNLOAD_DIR=/downloads / NODE_OPTIONS=--disable-warning=ExperimentalWarning`。
@@ -105,7 +105,7 @@ docker compose --profile https up -d
 | 下载目录 | `./downloads` → `/downloads` | `x-hongguo.volumes[1]` | 相对 compose 文件所在目录；Linux 上改成宿主机路径时同样需 `mkdir` + `chown 1000:1000` |
 | 监听地址与端口 | `127.0.0.1:3000:3000` | `services.hongguo.ports` | 容器内固定 3000；对外暴露前先改令牌 |
 | 运行用户 | `"1000:1000"` | `x-hongguo.user` | 容器进程 uid/gid，需对宿主机挂载目录可写 |
-| 镜像标签 | `hongguo-full:0.1.17` | `x-hongguo.image` | 升级时改这里 |
+| 镜像标签 | `hongguo-full:0.1.18` | `x-hongguo.image` | 升级时改这里 |
 | 播放缓存上限 | `1024` MB | `services.hongguo.environment.HONGGUO_STREAM_CACHE_MB` | 在线播放本地准备缓存，最小 32，按 LRU 淘汰，跳过正在播放 |
 | Caddy 域名 / 端口 | `localhost` / `80, 443` | `services.caddy.environment` / `ports` | 仅 `https` profile |
 
@@ -140,7 +140,7 @@ docker run --rm -v hongguo-full_hongguo-data:/data -v "$PWD:/backup" alpine \
 
 - 镜像内置 `HEALTHCHECK`：api 角色请求 `http://127.0.0.1:3000/health`（返回 `{status:"ok", role}`），worker 角色直接通过。`docker inspect --format '{{.State.Health.Status}}' <容器>`。
 - `exec format error`：构建/运行在主机的原生架构上但镜像是 amd64；在 x86_64 机器构建，或用 `docker buildx build --platform linux/amd64` 后推送镜像再拉取（compose 已固定 `platform: linux/amd64`）。
-- `No such image: hongguo-full:0.1.17`（离线版 `pull_policy: never` 直接报错）：还没导入镜像，先 `docker load -i hongguo-full-0.1.17-linux-amd64.tar.gz`，再 `docker images hongguo-full` 确认标签；或把 `x-hongguo.image` 改成实际标签。
+- `No such image: hongguo-full:0.1.18`（离线版 `pull_policy: never` 直接报错）：还没导入镜像，先 `docker load -i hongguo-full-0.1.18-linux-amd64.tar.gz`，再 `docker images hongguo-full` 确认标签；或把 `x-hongguo.image` 改成实际标签。
 - 页面一直要求输入令牌 / 403：compose 里的 `HONGGUO_TOKEN` 与你地址栏 `?token=` 不一致；改完后 `docker compose up -d` 重建容器。
 - `database is locked` / 租约异常：`/data` 放到了网络卷，换回本地卷。
 - 页面能开但下载一直 `pending`：确认 `hongguo-worker`（或 api 角色同时消费）在跑，`docker compose ps` 看 worker 是否 `Up`。
@@ -152,7 +152,7 @@ docker run --rm -v hongguo-full_hongguo-data:/data -v "$PWD:/backup" alpine \
 
 极空间 Docker 网页端没有 Compose CLI，只能「导入镜像 + 新建项目粘贴 yaml」，且有几处硬性限制，因此单独提供 `deploy/zspace/docker-compose.yml`（说明见 `deploy/zspace/README.md`）：
 
-1. 把 `dist/hongguo-full-0.1.17-linux-amd64.tar.gz` 放到 NAS 的 `个人空间/docker compose/`（与已有镜像包同目录）；在 **Docker → 镜像 → 导入** 选中它，镜像列表出现 `hongguo-full` / `0.1.17`。
+1. 把 `dist/hongguo-full-0.1.18-linux-amd64.tar.gz` 放到 NAS 的 `个人空间/docker compose/`（与已有镜像包同目录）；在 **Docker → 镜像 → 导入** 选中它，镜像列表出现 `hongguo-full` / `0.1.18`。
 2. 在 **Docker → 项目 → 新建** 粘贴 `deploy/zspace/docker-compose.yml` 全文（项目名 `hongguo-full`），部署。
 3. 打开 `http://<NAS-IP>:3003/`（极空间版默认不启用访问令牌；如需令牌，取消 compose 中 `HONGGUO_TOKEN` 注释后重新部署，并用 `?token=<HONGGUO_TOKEN>` 首次进入）。
 4. 日志持续写入 `./data/logs/app.log`（5 MB 轮转，保留 4 份），在极空间文件管理或 Docker → 项目 → 日志查看。
@@ -172,6 +172,7 @@ docker run --rm -v hongguo-full_hongguo-data:/data -v "$PWD:/backup" alpine \
 
 ## 验证状态
 
+- 2026-12-25（0.1.18）：修复下载遇临时取源失败（App 播放接口空响应 + 官网公开源不提供本集）后任务直接保持失败、不像桌面版自动重试的问题。`server/queue.cjs` 新增 `planRetry()`、`promoteDueRetries()`、`armRetryTimer()` 与失败分类：空响应/注册拒绝/临时源拒绝（含 `PUBLIC_ACCESS_LIMITED` 且 App 失败为空响应/网络错误）最多 6 轮等待 15/30/60/120/300/600 秒；来源暂不可用最多 3 轮等待 3/8/15 分钟；普通网络/超时/传输不完整最多 3 轮等待 10/30/60 秒；权限/磁盘/目录变化等不重试。`taskView` 暴露 `retryAt/sourceRetries/sourceRetryLimit`，`download-failed` 事件带 `retryAt`；`stop` 支持停止等待重试的任务，`pauseAll` 一并取消等待重试，`requeueMany/requeueAll`、`completeOwned` 清理重试状态；`server/storage.cjs` 持久化 `promoteDueRetries/nextRetryAt` 并在重启后继续轮询。实测 BOSS 第二季 253~263 集取源恢复正常；新增队列自动重试回归测试；`npm test` 43 项通过。
 - 2026-12-25（0.1.17）：修正「合并整部剧（多选）」的剧集列表：不再过滤掉正在下载/排队的剧；`DownloadManager` 的 `loadSeriesList()` 改为读取完整下载任务剧集库（不再传 `downloadedOnly`），`mergePoolList` 包含所有有下载记录的剧并按剧名/季号排序，每行统一展示「剧名 第NN季 + N 集」（N=登记分集总数）；合并队列中未下完剧显示「已下载 x / y 集」。下载任务页签仍按剧集分组展示全部状态（已完成/下载中/等待中）；新增 UI 回归测试覆盖下载中与排队剧集在任务页签和合并弹窗中的展示；`npm test` 42 项通过。
 - 2026-12-25（0.1.16）：优化「合并整部剧（多选）」弹窗。界面改为左右双栏：左侧「选择剧集（N）」滚动勾选列表（显示剧名 第NN季 + 已下载集数，带全选/清空），右侧「合并队列（按此顺序）」支持上移/下移/移除；底部保留三种合并方式按钮（说明改为按钮 title 提示）与删除已合并分集开关。左侧列表新增过滤：只展示已登记分集全部下载完成（`completed >= total`、无排队/下载中/失败残留）的剧集，正在下载或排队的剧不再出现；部分合并仍走「已下载分集 → 合并所选」。新增 `check-ui-state` 弹窗 UI 回归测试（过滤 + 全选/清空）；`npm test` 42 项通过。
 - 2026-12-25（0.1.15）：下载管理「下载任务」页移除记录改为只归档隐藏：`Queue.archiveTasks()` 给任务记录打 `archived` 标记（不删库、不动文件），`listTasks()` 返回的视图带 `archived` 标记供前端在「下载任务」页签过滤；`seriesList()`、`seriesEpisodes()`、`storageUsage()` 与合并流程仍包含被移除的分集，「已下载分集」页签照常显示。整部剧移除、清空已完成、移除已选、单集移除都走 `archive-tasks` 通道；进行中/等待中的任务需先暂停再移除；重新下载同一集自动取消归档；`resumeAll` 跳过已归档任务。`bridge/preload.js` 与 `web/src/web-bridge.js` 暴露 `archiveTasks`；新增服务端与 UI 回归测试（移除后文件不变、分集库与合并可用、归档任务不出现在任务页签但保留在已下载分集）；`npm test` 42 项通过。

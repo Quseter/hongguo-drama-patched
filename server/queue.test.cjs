@@ -73,7 +73,8 @@ function setup(t, options = {}) {
     const events = [];
     const media = options.media || fakeMedia();
     const queue = new Queue({
-        store, media, settings: settingsWith(options.settings), autoStart: false, pollMs: 0,
+        store, media, settings: settingsWith(options.settings), autoStart: options.autoStart === true, pollMs: 0,
+        ...(options.retryDelays ? { retryDelays: options.retryDelays } : {}),
         fileUrl: id => `http://files.test/${id}`,
         broadcast: (event, data) => events.push({ event, data }),
     });
@@ -667,4 +668,68 @@ test('archive: archived stopped tasks stay hidden from resumeAll', async t => {
     assert.equal(queue.resumeAll().count, 0);
     assert.equal(queue.listTasks()[0].archived, true);
     assert.equal(queue.listTasks()[0].status, 'failed');
+});
+
+test('queue: temporary source failures schedule bounded automatic retries and can be stopped or paused', async t => {
+    const sourceError = () => Object.assign(new Error('本集取源失败：App：播放接口返回空响应，原因尚未确认；网页：官网公开片源不提供本集'), {
+        code: 'SOURCE_UNAVAILABLE', sources: [
+            { source: 'app_race', code: 'EMPTY_RESPONSE', message: '播放接口返回空响应，原因尚未确认' },
+            { source: 'app', code: 'EMPTY_RESPONSE', message: '播放接口返回空响应，原因尚未确认' },
+            { source: 'web', code: 'PUBLIC_ACCESS_LIMITED', message: '官网公开片源不提供本集，需在官方 App 观看' },
+        ],
+    });
+    let attempts = 0;
+    const media = fakeMedia({
+        download: async (task, store, signal, update) => {
+            update(10);
+            if (task.vid === '1001') {
+                attempts += 1;
+                if (attempts === 1) throw sourceError();
+            }
+            if (task.vid === '1002' || task.vid === '1003') throw sourceError();
+            fs.writeFileSync(store.output(task), Buffer.from(`fake:${task.vid}`));
+            update(100);
+        },
+    });
+    const { store, queue, events } = setup(t, { media, settings: { max_concurrent: 1 }, retryDelays: { rejection: [50, 90] } });
+
+    // 1) transient empty response waits for its retry slot, then succeeds
+    await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }] });
+    queue.drain();
+    const taskOf = vid => queue.listTasks().find(task => task.hongguoInfo?.vid === vid);
+    await waitFor(() => taskOf('1001')?.status === 'failed' && taskOf('1001')?.retryAt);
+    const waiting = taskOf('1001');
+    assert.equal(waiting.sourceRetries, 1);
+    assert.equal(waiting.sourceRetryLimit, 2);
+    assert.match(waiting.error, /自动重试（1\/2）/);
+    const failedEvent = events.find(e => e.event === 'download-failed' && e.data.id === waiting.id);
+    assert.ok(failedEvent && failedEvent.data.retryAt > 0, 'download-failed event carries retryAt for the waiting UI');
+    await tick(90);
+    queue.drain();
+    await waitFor(() => taskOf('1001')?.status === 'completed');
+    assert.equal(store.get(waiting.id).sourceRetries, undefined, 'completed task clears retry counters');
+
+    // 2) bounded retries: after the configured attempts the task stays failed without a retry slot
+    await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1002', vid_index: 2 }] });
+    queue.drain();
+    await waitFor(() => taskOf('1002')?.retryAt);
+    assert.equal(taskOf('1002').sourceRetries, 1);
+    await tick(80);
+    queue.drain();
+    await waitFor(() => taskOf('1002')?.retryAt && taskOf('1002').sourceRetries === 2);
+    await tick(130);
+    queue.drain();
+    await waitFor(() => taskOf('1002')?.status === 'failed' && !taskOf('1002').retryAt);
+    assert.equal(store.get(taskOf('1002').id).sourceRetries, 2);
+
+    // 3) stopping a waiting task cancels its automatic retry
+    await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1003', vid_index: 3 }] });
+    queue.drain();
+    await waitFor(() => taskOf('1003')?.retryAt);
+    const id3 = taskOf('1003').id;
+    const stopped = queue.stop(id3);
+    assert.equal(stopped.success, true);
+    assert.equal(store.get(id3).status, 'cancelled');
+    assert.equal(store.get(id3).retryAt, undefined);
+    assert.equal(taskOf('1003').status, 'stopped');
 });

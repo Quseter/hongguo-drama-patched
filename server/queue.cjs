@@ -22,6 +22,57 @@ const STATUS_MAP = {
   interrupted: 'stopped',
 };
 
+// Bounded automatic retry windows for temporary source/transport failures (matches the desktop queue).
+const SOURCE_RETRY_DELAYS = [3, 8, 15].map(minutes => minutes * 60000);
+const TRANSFER_RETRY_DELAYS = [10, 30, 60].map(seconds => seconds * 1000);
+const REJECTION_RETRY_DELAYS = [15, 30, 60, 120, 300, 600].map(seconds => seconds * 1000);
+
+function isTransientRegistrationFailure(error) {
+  const app = error?.code === 'DEVICE_REGISTRATION_FAILED' ? error
+    : error?.code === 'SOURCE_UNAVAILABLE' && Array.isArray(error.sources)
+      ? error.sources.find(item => item.source === 'app' || item.source === 'app_race') : null;
+  return /^(?:TIMEOUT|NETWORK_ERROR|HTTP_(?:408|5\d\d))$/.test(app?.registrationFailure || '');
+}
+
+function isDownloadSourceRejection(error) {
+  if (error?.code === 'DEVICE_REGISTRATION_FAILED') return !isTransientRegistrationFailure(error);
+  return error?.code === 'SOURCE_UNAVAILABLE' && Array.isArray(error.sources)
+    && error.sources.some(item => (item.source === 'app' || item.source === 'app_race')
+      && /^(?:DEVICE_REGISTRATION_FAILED|HTTP_(?:403|429))$/.test(item.code));
+}
+
+function sourceFailureHasEmpty(error) {
+  return Array.isArray(error?.sources) && error.sources.some(item => item.code === 'EMPTY_RESPONSE');
+}
+
+function sourceFailureIsTransient(error) {
+  const sources = Array.isArray(error?.sources) ? error.sources : [];
+  // A timeout on another route cannot repair an explicit App/device rejection.
+  if (sources.some(item => item.source === 'app' && /^(?:DEVICE_REGISTRATION_FAILED|HTTP_(?:403|429)|BUSINESS_REJECTED|SECURITY_BLOCKED)$/.test(item.code))) return false;
+  return sources.some(item => (item.source === 'web' && /^HTTP_(?:404|410)$/.test(item.code))
+    || /^(?:TIMEOUT|NETWORK_ERROR|HTTP_(?:408|5\d\d))$/.test(item.code));
+}
+
+function isDeferrableSourceError(task, error) {
+  if (!/^\d{1,30}$/.test(String(task.vid || ''))) return false;
+  const code = String(error?.code || '');
+  if (['ERR_CANCELED', 'ABORT_ERR', 'MOUNT_CHANGED', 'ARTIFACT_INVALID', 'ENOSPC', 'EACCES', 'EPERM', 'EROFS', 'ENOENT', 'ENOTDIR', 'ESTALE'].includes(code)) return false;
+  if (isTransientRegistrationFailure(error)) return true;
+  if (code === 'EMPTY_RESPONSE') return true;
+  if (code === 'SOURCE_UNAVAILABLE') {
+    const sources = Array.isArray(error.sources) ? error.sources : [];
+    return !sources.some(item => item.code === 'SECURITY_BLOCKED')
+      && (sourceFailureIsTransient(error) || sourceFailureHasEmpty(error));
+  }
+  if (error?.mediaStatus === 408 || error?.mediaStatus >= 500 && error?.mediaStatus <= 599) return true;
+  if (['ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'ERR_BAD_RESPONSE', 'ERR_STREAM_PREMATURE_CLOSE', 'EAI_AGAIN',
+    'ENOTFOUND', 'ENETUNREACH', 'EHOSTUNREACH', 'ECONNREFUSED', 'ERR_NETWORK', 'MEDIA_TRANSFER_ERROR'].includes(code)) return true;
+  const message = String(error?.message || '');
+  // Local disk/permission problems must be handled manually; transient network or transfer failures are retried.
+  if (/存储空间不足|不可写|挂载|上限|目录已改变|分集目录|画面尺寸与片源不一致|解密信息无效|任务已取消|已取消/.test(message)) return false;
+  return /超时|timeout|网络|连接|传输不完整|不是完整视频|EPIPE|socket hang up|ECONNRESET/i.test(message);
+}
+
 async function mapLimit(items, limit, fn) {
   const results = new Array(items.length);
   let index = 0;
@@ -62,7 +113,7 @@ function metaFromOptions(options) {
 }
 
 class Queue {
-  constructor({ store, media, settings, broadcast = () => {}, fileUrl = null, owner = crypto.randomUUID(), leaseMs = LEASE_MS, autoStart = true, pollMs = 0, artifacts = null }) {
+  constructor({ store, media, settings, broadcast = () => {}, fileUrl = null, owner = crypto.randomUUID(), leaseMs = LEASE_MS, autoStart = true, pollMs = 0, artifacts = null, retryDelays = null }) {
     this.store = store;
     this.media = media;
     this.settings = settings;
@@ -83,8 +134,14 @@ class Queue {
     this.stopped = false;
     this.pollTimer = null;
     this.downloadTimer = null;
+    this.retryTimer = null;
     this.nextDownloadAt = 0;
     this.started = false;
+    this.retryDelays = {
+      source: Array.isArray(retryDelays?.source) ? retryDelays.source : SOURCE_RETRY_DELAYS,
+      transfer: Array.isArray(retryDelays?.transfer) ? retryDelays.transfer : TRANSFER_RETRY_DELAYS,
+      rejection: Array.isArray(retryDelays?.rejection) ? retryDelays.rejection : REJECTION_RETRY_DELAYS,
+    };
   }
 
   emit(event, data) {
@@ -109,9 +166,32 @@ class Queue {
   }
 
   // ── queue pumping ───────────────────────────────────────────────────────────
+  promoteDueRetries() {
+    let rows = [];
+    try { rows = this.store.promoteDueRetries(Date.now()); } catch { return 0; }
+    if (rows.length) this.emit('download-queue-changed', {});
+    return rows.length;
+  }
+
+  armRetryTimer() {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    if (this.stopped) return;
+    let due = 0;
+    try { due = this.store.nextRetryAt(); } catch { return; }
+    if (!due) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (!this.stopped && this.autoStart) this.drain();
+    }, Math.max(100, due - Date.now()));
+    if (this.retryTimer.unref) this.retryTimer.unref();
+  }
+
   drain() {
     if (this.stopped) return;
     try {
+      this.promoteDueRetries();
+      this.armRetryTimer();
       while (!this.stopped && this.active.size < this.concurrency()) {
         let peek;
         try { peek = this.store.nextQueued(); } catch { this.stopped = true; return; }
@@ -129,6 +209,25 @@ class Queue {
         this.run(task);
       }
     } catch { this.stopped = true; }
+  }
+
+  planRetry(task, error) {
+    if (task.type !== 'download' || !isDeferrableSourceError(task, error)) return null;
+    const retries = Number(task.sourceRetries) || 0;
+    const rejectionRetry = isDownloadSourceRejection(error) || isTransientRegistrationFailure(error)
+      || error?.code === 'EMPTY_RESPONSE'
+      || (error?.code === 'SOURCE_UNAVAILABLE' && sourceFailureHasEmpty(error));
+    const delays = rejectionRetry ? this.retryDelays.rejection
+      : error?.code === 'SOURCE_UNAVAILABLE' || [404, 410].includes(error?.mediaStatus) ? this.retryDelays.source
+      : this.retryDelays.transfer;
+    if (!Array.isArray(delays) || retries >= delays.length) return null;
+    const delay = Math.max(0, Number(delays[retries]) || 0);
+    const wait = delay >= 120000 ? `${delay / 60000} 分钟` : `${Math.max(1, Math.round(delay / 1000))} 秒`;
+    const message = errorText(error);
+    return {
+      retryAt: Date.now() + delay, sourceRetries: retries + 1, sourceRetryLimit: delays.length,
+      error: `${message} 将在 ${wait}后自动重试（${retries + 1}/${delays.length}）。`,
+    };
   }
 
   run(task) {
@@ -211,8 +310,16 @@ class Queue {
       } catch (error) {
         if (!lost && !storageFailed) {
           try {
-            const settled = this.store.finish(task, this.owner, { status: 'failed', error: errorText(error) });
+            let retry = null;
+            if (!controller.signal.aborted && error?.code !== 'ERR_CANCELED' && error?.code !== 'ABORT_ERR') {
+              try { retry = this.planRetry(task, error); } catch { retry = null; }
+            }
+            const changes = retry
+              ? { status: 'failed', error: retry.error, retryAt: retry.retryAt, sourceRetries: retry.sourceRetries, sourceRetryLimit: retry.sourceRetryLimit }
+              : { status: 'failed', error: errorText(error) };
+            const settled = this.store.finish(task, this.owner, changes);
             if (!settled) lost = true;
+            else if (retry) this.armRetryTimer();
           } catch {
             storageFailed = true;
             this.stopped = true;
@@ -258,8 +365,12 @@ class Queue {
     const info = { series_id: row.seriesId, series_title: meta.rawSeriesName, season: meta.season, vid: row.vid, vid_index: row.episodeIndex, episode_number: this.store.episodeNumberOf(row) };
     if (row.status === 'completed') {
       this.emit('download-completed', { id, path: this.relativeFile(row), actualQuality: null, qualityNotice: '', hongguoInfo: info });
-    } else if (row.status === 'failed') {
-      this.emit('download-failed', { id, error: row.error || '下载失败', retryAt: null, hongguoInfo: info });
+      } else if (row.status === 'failed') {
+      this.emit('download-failed', {
+        id, error: row.error || '下载失败', retryAt: Number(row.retryAt) || null,
+        sourceRetries: Number(row.sourceRetries) || 0, sourceRetryLimit: Number(row.sourceRetryLimit) || 3,
+        qualityNotice: '', hongguoInfo: info,
+      });
     } else if (row.status === 'cancelled' || row.status === 'interrupted') {
       this.emit('download-stopped', { id, qualityNotice: '', error: row.error || '', hongguoInfo: info });
     }
@@ -323,6 +434,9 @@ class Queue {
     return {
       id: task.id, type: 'hongguo',
       ...(task.archived === true ? { archived: true } : {}),
+      ...(task.status === 'failed' && Number(task.retryAt) > 0 ? {
+        retryAt: Number(task.retryAt), sourceRetries: Number(task.sourceRetries) || 0, sourceRetryLimit: Number(task.sourceRetryLimit) || 3,
+      } : {}),
       title: `《${info.series_title || '未命名短剧'}》第${meta.season}季 ${episodeCode}${task.episodeTitle ? ' ' + task.episodeTitle : ''}`,
       filename: path.basename(this.store.relativeArtifactPath(task)),
       status,
@@ -583,6 +697,16 @@ class Queue {
     let task;
     try { task = this.store.get(taskId); } catch (error) { return { success: false, error: errorText(error) }; }
     if (task.type === 'merge') return this.cancelMerge(taskId);
+    if (task.type === 'download' && task.status === 'failed' && Number(task.retryAt) > 0) {
+      // 停止等待中的自动重试
+      const next = { ...task, status: 'cancelled', error: '已停止自动重试', updatedAt: new Date().toISOString() };
+      delete next.retryAt; delete next.sourceRetries; delete next.sourceRetryLimit;
+      this.store.write(next);
+      this.armRetryTimer();
+      this.emit('download-stopped', { id: taskId, qualityNotice: '', error: '已停止自动重试' });
+      this.emit('download-queue-changed', {});
+      return { success: true, task: this.taskView(this.store.get(taskId)) };
+    }
     if (!['queued', 'running'].includes(task.status)) return { success: false, error: '当前任务不能停止' };
     const wasLocal = this.controllers.has(taskId);
     this.store.cancelMany([taskId], '已手动停止');
@@ -621,6 +745,7 @@ class Queue {
     const rows = this.store.cancelAllActive('已手动暂停');
     for (const task of rows) this.controllers.get(task.id)?.abort();
     for (const task of rows) if (!this.controllers.has(task.id) && task.type === 'download') this.emit('download-stopped', { id: task.id, error: '已手动暂停', qualityNotice: '' });
+    this.armRetryTimer();
     this.emit('download-queue-changed', {});
     return { success: true, count: rows.length };
   }
@@ -1085,6 +1210,7 @@ class Queue {
     this.stopped = true;
     clearInterval(this.pollTimer);
     clearTimeout(this.downloadTimer);
+    clearTimeout(this.retryTimer);
     try { this.store.interruptOwned(this.owner, '服务已停止，请手动重试'); } catch {}
     for (const controller of this.controllers.values()) { try { controller.abort(); } catch {} }
     if (this.jobs.size) {

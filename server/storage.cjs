@@ -502,6 +502,7 @@ class Storage {
     const current = this.row(task.id);
     if (!current || current.status !== 'running' || current.owner !== owner) return false;
     const next = cancelOwnership({ ...current, ...changes, updatedAt: new Date().toISOString() });
+    if (next.status === 'completed') { delete next.retryAt; delete next.sourceRetries; delete next.sourceRetryLimit; }
     this.tx(() => { this.write(next); this.save(); });
     for (const key of Object.keys(task)) delete task[key];
     Object.assign(task, next);
@@ -532,6 +533,7 @@ class Storage {
         const task = this.row(id);
         if (!task || !['queued', 'running'].includes(task.status)) continue;
         Object.assign(task, { status: 'cancelled', error: message, updatedAt: new Date().toISOString() });
+        delete task.retryAt; delete task.sourceRetries; delete task.sourceRetryLimit;
         cancelOwnership(task);
         this.write(task); out.push(task);
       }
@@ -541,16 +543,45 @@ class Storage {
   }
   cancelAllActive(message) {
     return this.tx(() => {
-      const rows = this.db.prepare("SELECT data FROM tasks WHERE status IN ('queued', 'running')").all().map(row => JSON.parse(row.data));
+      const rows = this.db.prepare("SELECT data FROM tasks WHERE status IN ('queued', 'running') OR (type = 'download' AND status = 'failed')").all().map(row => JSON.parse(row.data))
+        .filter(task => ['queued', 'running'].includes(task.status) || Number(task.retryAt) > 0);
       const now = new Date().toISOString();
       for (const task of rows) {
         Object.assign(task, { status: 'cancelled', error: message, updatedAt: now });
+        delete task.retryAt; delete task.sourceRetries; delete task.sourceRetryLimit;
         cancelOwnership(task);
         this.write(task);
       }
       if (rows.length) this.save();
       return rows;
     });
+  }
+  // Automatic retry bookkeeping: failed download rows carrying retryAt wait until that timestamp.
+  promoteDueRetries(now = Date.now()) {
+    return this.tx(() => {
+      const rows = this.db.prepare("SELECT data FROM tasks WHERE type = 'download' AND status = 'failed'").all().map(row => JSON.parse(row.data))
+        .filter(task => task.archived !== true && Number(task.retryAt) > 0 && Number(task.retryAt) <= now);
+      if (!rows.length) return [];
+      const stamp = new Date().toISOString();
+      for (const task of rows) {
+        Object.assign(task, { status: 'queued', progress: 0, receivedBytes: 0, totalBytes: 0, updatedAt: stamp });
+        delete task.retryAt;
+        delete task.error;
+        this.write(task);
+      }
+      this.save();
+      return rows;
+    });
+  }
+  nextRetryAt() {
+    let earliest = 0;
+    for (const row of this.db.prepare("SELECT data FROM tasks WHERE type = 'download' AND status = 'failed'").all()) {
+      const task = JSON.parse(row.data);
+      if (task.archived === true) continue;
+      const at = Number(task.retryAt) || 0;
+      if (at > 0 && (!earliest || at < earliest)) earliest = at;
+    }
+    return earliest;
   }
   requeueMany(ids) {
     return this.tx(() => {
@@ -560,6 +591,7 @@ class Storage {
         if (!task || !['failed', 'cancelled', 'interrupted'].includes(task.status)) continue;
         Object.assign(task, { status: 'queued', progress: 0, error: '', updatedAt: new Date().toISOString() });
         delete task.artifact; delete task.archived; delete task.archivedAt;
+        delete task.retryAt; delete task.sourceRetries; delete task.sourceRetryLimit;
         cancelOwnership(task);
         this.write(task); out.push(task);
       }
@@ -574,6 +606,7 @@ class Storage {
       for (const task of rows) {
         Object.assign(task, { status: 'queued', progress: 0, error: '', updatedAt: now });
         delete task.artifact; delete task.archived; delete task.archivedAt;
+        delete task.retryAt; delete task.sourceRetries; delete task.sourceRetryLimit;
         cancelOwnership(task);
         this.write(task);
       }
