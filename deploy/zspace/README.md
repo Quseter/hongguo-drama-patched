@@ -1,10 +1,10 @@
-# 极空间（ZOS / x86 NAS）部署说明 —— 红果短剧统一版 hongguo-full 0.1.19
+# 极空间（ZOS / x86 NAS）部署说明 —— 红果短剧统一版 hongguo-full 0.1.20
 
 ## 目录约定
 
 | 用途 | NAS 路径（文件管理里看到的位置） | 说明 |
 | --- | --- | --- |
-| 镜像包 | `/nvme17/my/data/docker compose/hongguo-full-0.1.19-linux-amd64.tar.gz` | 与已有的 moviepilot、hongguo-web 镜像包放一起 |
+| 镜像包 | `/nvme17/my/data/docker compose/hongguo-full-0.1.20-linux-amd64.tar.gz` | 与已有的 moviepilot、hongguo-web 镜像包放一起 |
 | 项目文件 | `/nvme17/my/data/appData/hongguo-full/docker-compose.yml` | 极空间「Docker → 项目」以项目名建目录 |
 | 数据 | 项目目录下 `./data`（`/nvme17/my/data/appData/hongguo-full/data`） | tasks.db、settings.json、playback.json、account.key、播放缓存 |
 | 日志 | 项目目录下 `./data/logs/app.log`（`/nvme17/my/data/appData/hongguo-full/data/logs`） | 0.1.1 起持续落盘，单文件 5 MB，保留 `app.log.1`~`app.log.4` |
@@ -13,11 +13,11 @@
 
 ## 部署步骤（极空间客户端 / 网页端）
 
-1. **导入镜像**：Docker → 镜像 → 导入（本地镜像文件）→ 选 `docker compose/hongguo-full-0.1.19-linux-amd64.tar.gz` → 等待解析完成。
-   导入后镜像列表应出现 `hongguo-full`，标签 `0.1.19`（大小约 250 MB）。
+1. **导入镜像**：Docker → 镜像 → 导入（本地镜像文件）→ 选 `docker compose/hongguo-full-0.1.20-linux-amd64.tar.gz` → 等待解析完成。
+   导入后镜像列表应出现 `hongguo-full`，标签 `0.1.20`（大小约 250 MB）。
 2. **新建项目**：Docker → 项目 → 新建 → 项目名 `hongguo-full` → 把 `deploy/zspace/docker-compose.yml` 的全部内容粘进去 → 部署。
    - 若界面支持「选择目录 / 导入 compose 文件」，直接选 `/nvme17/my/data/appData/hongguo-full`。
-   - 若此前已建过 `hongguo-full` 项目：把 compose 里的 `image:` 改成 `hongguo-full:0.1.19`，删掉 `HONGGUO_TOKEN` 那一行（或按注释重新填），重新部署。
+   - 若此前已建过 `hongguo-full` 项目：把 compose 里的 `image:` 改成 `hongguo-full:0.1.20`，删掉 `HONGGUO_TOKEN` 那一行（或按注释重新填），重新部署。
 3. **访问**：`http://<NAS-IP>:3003/`
    - 本机 NAS IP 为 `192.168.31.207`（可在 系统设置 → 网络 查看）。
    - 0.1.1 起默认不启用访问令牌，打开即可使用。**任何能访问 3003 端口的设备都能操作**，仅建议在可信局域网使用；需要门禁时在 compose 里取消 `HONGGUO_TOKEN` 注释并填 32~256 位随机串（`openssl rand -hex 32`），然后重新部署，访问时用 `?token=<该令牌>` 首次进入。
@@ -43,6 +43,11 @@
 
 其余安全项保持一致：`read_only` 根文件系统、`/tmp` tmpfs、`cap_drop: [ALL]`、`no-new-privileges`、`init`、`stop_grace_period: 45s`。
 
+## 0.1.20 新增（合并整部剧标记已合并的剧集）
+
+- 「合并整部剧（多选）」弹窗里，**已经成功合并过**的剧集（按剧集 + 季号匹配最近一次成功合并的任务）会显示「已合并」标记：左栏「选择剧集」每行剧名后显示标签，右栏「合并队列」也同步显示；鼠标悬停可看到合并输出的文件名与完成时间。
+- 只认成功完成的合并记录，失败 / 取消 / 进行中的合并不算；已合并的剧集仍可再次勾选重新合并（例如新增了分集之后）。打开弹窗时会刷新合并任务列表，合并完成后标记也会自动出现。
+- 新增 UI 回归测试（已合并剧集显示标记、失败合并不显示、加入队列后仍带标记）；`npm test` 44 项通过。
 ## 0.1.19 修复（任务已达上限，请备份后维护任务库）
 
 - 原因：任务库上限原本按**全部**记录计算。极空间任务库当时共 9,973 条：未移除的任务 1,518 条（1,491 集已完成分集 + 27 条合并记录），已「移除」（归档、为保留「已下载分集」与合并能力并未删除）的已下载分集记录 8,455 条；归档记录占满了 10,000 条名额，继续下载就会报「任务已达上限」。

@@ -553,6 +553,7 @@ function DownloadManager({ onNavigate, active = true }) {
     setMergeDeleteSources(false);
     setMergeSelection(Array.isArray(preset) ? preset : []);
     setMergeAsk(true);
+    loadMergeTasks().catch(() => {});
     if (!Array.isArray(preset)) {
       setMergePicking(true);
       try { await loadSeriesList(true); } catch (_) {} finally { setMergePicking(false); }
@@ -818,6 +819,27 @@ function DownloadManager({ onNavigate, active = true }) {
     completed: Number(series.completed) || 0,
     total: Number(series.total) || 0,
   })), [seriesList]);
+  // 已成功合并过的剧集（按剧集 + 季号匹配最近一次成功合并），用于合并整部剧弹窗的「已合并」标记。
+  const mergedBySeries = useMemo(() => {
+    const map = new Map();
+    for (const task of mergeTasks) {
+      if (task.status !== 'completed') continue;
+      const key = `${String(task.seriesId)}|${Number(task.season) || 1}`;
+      const stamp = Number(task.endTime) || 0;
+      const previous = map.get(key);
+      if (!previous || stamp >= previous.endTime) {
+        map.set(key, { endTime: stamp, outputName: task.outputName || task.output || '' });
+      }
+    }
+    return map;
+  }, [mergeTasks]);
+  const mergedInfoFor = (seriesId, season) => mergedBySeries.get(`${String(seriesId)}|${Number(season) || 1}`);
+  const mergedLabel = (info) => {
+    if (!info) return '';
+    const detail = [info.outputName, info.endTime ? new Date(info.endTime).toLocaleString(getLanguage(), { hour12: false }) : '']
+      .filter(Boolean).join(' · ');
+    return t("已合并：{0}", [detail || t("合集版")]);
+  };
   // 合并整部剧 lists every series that has download records (finished, downloading or queued), shown the same way.
   const mergePoolList = useMemo(() => [...mergeChoiceList].sort((a, b) =>
     String(a.seriesName || a.seriesTitle).localeCompare(String(b.seriesName || b.seriesTitle), 'zh-CN', { numeric: true })
@@ -1417,10 +1439,15 @@ function DownloadManager({ onNavigate, active = true }) {
                     <div className="dm-merge-pool-list">
                       {mergePoolList.map((row) => {
                         const checked = mergeSelection.some(item => String(item.seriesId) === row.seriesId);
+                        const merged = mergedInfoFor(row.seriesId, row.season);
+                        const rowTitle = merged
+                          ? mergedLabel(merged)
+                          : (row.completed < row.total ? t("已下载 {0} / {1} 集", [row.completed, row.total]) : undefined);
                         return (
-                          <label key={row.seriesId} className={`dm-merge-pool-row ${checked ? 'checked' : ''}`} title={row.completed < row.total ? t("已下载 {0} / {1} 集", [row.completed, row.total]) : undefined}>
+                          <label key={row.seriesId} className={`dm-merge-pool-row ${checked ? 'checked' : ''} ${merged ? 'merged' : ''}`} title={rowTitle}>
                             <input type="checkbox" checked={checked} onChange={() => toggleMergePick({ series_id: row.seriesId, series_title: row.seriesTitle, series_name: row.seriesName, season: row.season })} />
                             <span className="dm-merge-pool-name">{row.seriesName || row.seriesTitle} 第{String(row.season).padStart(2, '0')}季</span>
+                            {merged && <span className="dm-merge-tag">{t("已合并")}</span>}
                             <span className="dm-merge-pool-count">{t("{0} 集", [row.total])}</span>
                           </label>
                         );
@@ -1440,6 +1467,7 @@ function DownloadManager({ onNavigate, active = true }) {
                     <ol className="dm-merge-queue">
                       {mergeSelection.map((item, index) => {
                         const series = mergeChoiceList.find(row => row.seriesId === String(item.seriesId));
+                        const merged = mergedInfoFor(item.seriesId, item.season ?? series?.season ?? 1);
                         const epCount = Array.isArray(item.taskIds) ? item.taskIds.length : (series?.completed || 0);
                         const epTotal = series?.total || 0;
                         const queueMeta = Array.isArray(item.taskIds)
@@ -1449,6 +1477,7 @@ function DownloadManager({ onNavigate, active = true }) {
                           <li key={item.seriesId} className="dm-merge-queue-row">
                             <span className="dm-merge-order">{index + 1}</span>
                             <span className="dm-merge-name">{item.seriesName || series?.seriesName || item.seriesTitle || item.seriesId} 第{String(Number(item.season) || 1).padStart(2, '0')}季</span>
+                            {merged && <span className="dm-merge-tag" title={mergedLabel(merged)}>{t("已合并")}</span>}
                             <span className="dm-merge-meta">{queueMeta}</span>
                             <span className="dm-merge-order-actions">
                               <button type="button" className="icon-btn" disabled={index === 0} title={t("上移")} onClick={() => moveMergePick(index, -1)}>↑</button>

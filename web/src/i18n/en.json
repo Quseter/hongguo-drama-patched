@@ -2139,5 +2139,8 @@
   "维护任务库": "Maintain task database",
   "备份任务库并整理数据库（保留全部下载记录、已下载分集与合并记录）": "Back up the task database and compact it (keeps every download record, downloaded episode and merge record)",
   "正在备份并维护任务库…": "Backing up and maintaining the task database…",
-  "维护任务库失败": "Failed to maintain the task database"
+  "维护任务库失败": "Failed to maintain the task database",
+  "已合并": "Merged",
+  "已合并：{0}": "Merged: {0}",
+  "合集版": "collection"
 }

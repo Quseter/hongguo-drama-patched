@@ -2237,5 +2237,49 @@ async function mount(file, api, props = {}, storage = null) {
     } finally { ui.unmount(); }
   });
 
+  await test('merge dialog marks series that were already merged', async () => {
+    const makeTask = (id, seriesId, seriesTitle, index) => ({
+      id, type: 'hongguo', title: `${seriesTitle} S01E00${index}`, filename: `${id}.mp4`, status: 'completed', progress: 100,
+      receivedBytes: 0, totalBytes: 0, startTime: index,
+      hongguoInfo: { vid: `v${id}`, series_id: seriesId, series_title: seriesTitle, series_name: seriesTitle, season: 1, vid_index: index },
+      videoInfo: { cover: '' },
+    });
+    const tasks = [makeTask('a1', 'A', '剧甲', 1), makeTask('a2', 'A', '剧甲', 2), makeTask('b1', 'B', '剧乙', 1)];
+    const series = [
+      { series_id: 'A', series_title: '剧甲', series_name: '剧甲', season: 1, completed: 2, total: 2, episodes: [] },
+      { series_id: 'B', series_title: '剧乙', series_name: '剧乙', season: 1, completed: 1, total: 1, episodes: [] },
+    ];
+    const merges = [
+      { id: 'm1', seriesId: 'A', seriesName: '剧甲', season: 1, status: 'completed', outputName: '剧甲S01E01.mp4', endTime: Date.now() - 60000 },
+      { id: 'm2', seriesId: 'B', seriesName: '剧乙', season: 1, status: 'failed', error: '合并失败' },
+    ];
+    const ui = await mount('DownloadManager', {
+      getDownloadTasks: async () => tasks,
+      getSeriesList: async () => series,
+      getMergeTasks: async () => merges,
+    });
+    try {
+      await ui.flush();
+      ui.button('合并整部剧（多选）').props.onClick();
+      await ui.flush();
+      const dialog = () => ui.nodes().find(n => typeof n.props.className === 'string' && n.props.className.includes('dm-merge-dialog'));
+      const poolRows = () => ui.nodes().filter(n => typeof n.props.className === 'string' && n.props.className.includes('dm-merge-pool-row'));
+      const textOf = n => typeof n === 'string' || typeof n === 'number' ? String(n) : (n?.children || []).map(textOf).join('');
+      const tags = () => ui.nodes().filter(n => typeof n.props.className === 'string' && n.props.className.includes('dm-merge-tag'));
+      const rowA = () => poolRows().find(n => textOf(n).includes('剧甲 第01季'));
+      const rowB = () => poolRows().find(n => textOf(n).includes('剧乙 第01季'));
+      assert.ok(textOf(dialog()).includes('选择剧集（2）'));
+      assert.ok(textOf(rowA()).includes('已合并'), 'completed merge marks the series in the picker');
+      assert.equal(textOf(rowB()).includes('已合并'), false, 'failed merge does not mark the series');
+      assert.equal(tags().length, 1);
+      assert.ok(String(rowA().props.title || '').includes('剧甲S01E01.mp4'), 'tooltip names the merged output');
+      ui.nodes().find(n => n.type === 'button' && n.children?.length === 1 && n.children[0] === '全选').props.onClick();
+      ui.render();
+      assert.equal(tags().length, 2, 'queue repeats the merged badge only for the merged series');
+      const queueRow = ui.nodes().find(n => typeof n.props.className === 'string' && n.props.className.includes('dm-merge-queue-row') && textOf(n).includes('剧甲 第01季'));
+      assert.ok(textOf(queueRow).includes('已合并'));
+    } finally { ui.unmount(); }
+  });
+
   process.exitCode = failures ? 1 : 0;
 })();

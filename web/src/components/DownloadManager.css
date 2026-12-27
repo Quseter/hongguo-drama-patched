@@ -593,6 +593,7 @@
 .dm-merge-pool-row input { width: 15px; height: 15px; }
 .dm-merge-pool-name { font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dm-merge-pool-count { margin-left: auto; color: var(--text-tertiary); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.dm-merge-tag { flex-shrink: 0; display: inline-flex; align-items: center; padding: 1px 7px; border: 1px solid var(--border); border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 600; line-height: 1.6; white-space: nowrap; }
 .dm-merge-pool-actions { flex-shrink: 0; display: flex; gap: 8px; padding-top: 10px; margin-top: 8px; border-top: 1px solid var(--border); }
 .dm-merge-picked .dm-merge-empty { flex: 1; margin: 2px 0; color: var(--text-tertiary); font-size: 13px; }
 .dm-merge-picked .dm-merge-queue { flex: 1; min-height: 0; overflow: auto; }
