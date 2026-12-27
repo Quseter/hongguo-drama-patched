@@ -733,3 +733,40 @@ test('queue: temporary source failures schedule bounded automatic retries and ca
     assert.equal(store.get(id3).retryAt, undefined);
     assert.equal(taskOf('1003').status, 'stopped');
 });
+
+test('maintenance: backup + compact keeps records and archived history does not count toward the task limit', async t => {
+    const { store, dataRoot, queue } = setup(t);
+    await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }] });
+    queue.drain();
+    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
+    const ids = queue.listTasks().map(task => task.id);
+    const before = ids.map(id => fs.readFileSync(store.output(store.get(id)), 'utf8'));
+
+    // Simulate a library whose archived history already fills the old 10k row ceiling.
+    store.tx(() => {
+        const insert = store.db.prepare('INSERT INTO tasks (id, status, type, data) VALUES (?, ?, ?, ?)');
+        for (let i = 0; i < 9990; i += 1) {
+            const id = `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+            const row = JSON.stringify({ id, type: 'download', seriesId: '999', vid: `9${i}`, episodeIndex: i + 1, quality: 'auto', status: 'completed', archived: true, progress: 100 });
+            insert.run(id, 'completed', 'download', row);
+        }
+    });
+    const counts = store.taskCounts();
+    assert.deepEqual({ total: counts.total, archived: counts.archived, active: counts.active }, { total: 9992, archived: 9990, active: 2 });
+
+    // Visible tasks are still far below the cap, so a new download can be queued.
+    const more = await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1003', vid_index: 3 }] });
+    assert.equal(more.added, 1);
+
+    const result = queue.maintainTasks();
+    assert.equal(result.success, true);
+    assert.ok(result.backup.file.startsWith('backups'));
+    assert.equal(result.backup.count, 9993);
+    assert.equal(fs.existsSync(path.join(dataRoot, result.backup.file)), true, 'backup file is written under data/backups');
+    assert.equal(store.taskCounts().total, 9993, 'maintenance never deletes records');
+    assert.deepEqual(ids.map(id => fs.readFileSync(store.output(store.get(id)), 'utf8')), before, 'download files are untouched');
+
+    assert.equal(queue.archiveTasks(ids).success, true);
+    const listed = queue.listTasks();
+    assert.equal(listed.filter(task => task.archived === true && task.hongguoInfo?.series_id === '123').length, 2);
+});

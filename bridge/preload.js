@@ -362,6 +362,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   deleteTask: (taskId) => ipcRenderer.invoke('delete-task', taskId),
   deleteTasks: (taskIds) => ipcRenderer.invoke('delete-tasks', taskIds),
   archiveTasks: (taskIds) => ipcRenderer.invoke('archive-tasks', taskIds),
+  maintainTasks: () => ipcRenderer.invoke('maintain-tasks'),
 
   // 文件清理
   deleteTaskWithFiles: (taskId, deleteFiles) => ipcRenderer.invoke('delete-task', taskId, { deleteFiles }),

@@ -11,6 +11,8 @@ const { downloadTaskView } = require('../core/native/download-task-view');
 
 const MAX_EPISODES = 1000;
 const MAX_TASKS = 10000;
+// Archived records stay for 已下载分集 / 合并, so only the absolute row count is capped separately.
+const MAX_RECORDS = 50000;
 const LEASE_MS = 60 * 1000;
 
 const STATUS_MAP = {
@@ -541,7 +543,9 @@ class Queue {
     try {
       ({ added, tasks } = this.store.tx(() => {
         const all = this.store.tasks;
-        if (all.length + chosen.length > MAX_TASKS) throw fail('任务已达上限，请备份后维护任务库', 409);
+        const activeCount = all.reduce((count, task) => count + (task.archived === true ? 0 : 1), 0);
+        if (activeCount + chosen.length > MAX_TASKS) throw fail('任务已达上限，请备份后维护任务库', 409);
+        if (all.length + chosen.length > MAX_RECORDS) throw fail('任务库记录已达上限，请备份后维护任务库', 409);
         const added = [], tasks = [];
         for (const ep of chosen) {
           const activeDifferent = all.find(task => task.type === 'download' && String(task.seriesId) === canonicalSeriesId
@@ -812,6 +816,27 @@ class Queue {
       count += 1;
     }
     return { success: true, count };
+  }
+
+  // Backup (verified snapshot in data/backups) then compact the SQLite task database.
+  // Never deletes records or files; archived/completed entries keep feeding 已下载分集 and 合并.
+  maintainTasks() {
+    if (this.active.size > 0 || this.liveMerge.size > 0) {
+      return { success: false, error: '有任务正在下载或合并，请先暂停后再维护任务库' };
+    }
+    const counts = this.store.counts();
+    if (counts.running > 0 || counts.mergeRunning > 0) {
+      return { success: false, error: '有任务正在运行，请先暂停后再维护任务库' };
+    }
+    try {
+      const before = this.store.taskCounts();
+      const backup = this.store.backupTasks();
+      const compacted = this.store.compactTasks();
+      const after = this.store.taskCounts();
+      return { success: true, backup, before, after, bytesBefore: compacted.before, bytesAfter: compacted.after };
+    } catch (error) {
+      return { success: false, error: `维护任务库失败：${errorText(error)}` };
+    }
   }
 
   deleteTask(id, options = {}) {

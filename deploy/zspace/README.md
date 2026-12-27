@@ -1,10 +1,10 @@
-# 极空间（ZOS / x86 NAS）部署说明 —— 红果短剧统一版 hongguo-full 0.1.18
+# 极空间（ZOS / x86 NAS）部署说明 —— 红果短剧统一版 hongguo-full 0.1.19
 
 ## 目录约定
 
 | 用途 | NAS 路径（文件管理里看到的位置） | 说明 |
 | --- | --- | --- |
-| 镜像包 | `/nvme17/my/data/docker compose/hongguo-full-0.1.18-linux-amd64.tar.gz` | 与已有的 moviepilot、hongguo-web 镜像包放一起 |
+| 镜像包 | `/nvme17/my/data/docker compose/hongguo-full-0.1.19-linux-amd64.tar.gz` | 与已有的 moviepilot、hongguo-web 镜像包放一起 |
 | 项目文件 | `/nvme17/my/data/appData/hongguo-full/docker-compose.yml` | 极空间「Docker → 项目」以项目名建目录 |
 | 数据 | 项目目录下 `./data`（`/nvme17/my/data/appData/hongguo-full/data`） | tasks.db、settings.json、playback.json、account.key、播放缓存 |
 | 日志 | 项目目录下 `./data/logs/app.log`（`/nvme17/my/data/appData/hongguo-full/data/logs`） | 0.1.1 起持续落盘，单文件 5 MB，保留 `app.log.1`~`app.log.4` |
@@ -13,11 +13,11 @@
 
 ## 部署步骤（极空间客户端 / 网页端）
 
-1. **导入镜像**：Docker → 镜像 → 导入（本地镜像文件）→ 选 `docker compose/hongguo-full-0.1.18-linux-amd64.tar.gz` → 等待解析完成。
-   导入后镜像列表应出现 `hongguo-full`，标签 `0.1.18`（大小约 250 MB）。
+1. **导入镜像**：Docker → 镜像 → 导入（本地镜像文件）→ 选 `docker compose/hongguo-full-0.1.19-linux-amd64.tar.gz` → 等待解析完成。
+   导入后镜像列表应出现 `hongguo-full`，标签 `0.1.19`（大小约 250 MB）。
 2. **新建项目**：Docker → 项目 → 新建 → 项目名 `hongguo-full` → 把 `deploy/zspace/docker-compose.yml` 的全部内容粘进去 → 部署。
    - 若界面支持「选择目录 / 导入 compose 文件」，直接选 `/nvme17/my/data/appData/hongguo-full`。
-   - 若此前已建过 `hongguo-full` 项目：把 compose 里的 `image:` 改成 `hongguo-full:0.1.18`，删掉 `HONGGUO_TOKEN` 那一行（或按注释重新填），重新部署。
+   - 若此前已建过 `hongguo-full` 项目：把 compose 里的 `image:` 改成 `hongguo-full:0.1.19`，删掉 `HONGGUO_TOKEN` 那一行（或按注释重新填），重新部署。
 3. **访问**：`http://<NAS-IP>:3003/`
    - 本机 NAS IP 为 `192.168.31.207`（可在 系统设置 → 网络 查看）。
    - 0.1.1 起默认不启用访问令牌，打开即可使用。**任何能访问 3003 端口的设备都能操作**，仅建议在可信局域网使用；需要门禁时在 compose 里取消 `HONGGUO_TOKEN` 注释并填 32~256 位随机串（`openssl rand -hex 32`），然后重新部署，访问时用 `?token=<该令牌>` 首次进入。
@@ -42,6 +42,15 @@
 | YAML 写法 | 锚点 + 行内列表 | 全部展开、块列表，避免网页粘贴被改写 |
 
 其余安全项保持一致：`read_only` 根文件系统、`/tmp` tmpfs、`cap_drop: [ALL]`、`no-new-privileges`、`init`、`stop_grace_period: 45s`。
+
+## 0.1.19 修复（任务已达上限，请备份后维护任务库）
+
+- 原因：任务库上限原本按**全部**记录计算。极空间任务库当时共 9,973 条：未移除的任务 1,518 条（1,491 集已完成分集 + 27 条合并记录），已「移除」（归档、为保留「已下载分集」与合并能力并未删除）的已下载分集记录 8,455 条；归档记录占满了 10,000 条名额，继续下载就会报「任务已达上限」。
+- 修复：
+  - 任务上限只统计**未归档**的任务记录（`MAX_TASKS = 10000`），已归档的已下载历史不再占名额；另加任务库总记录 50,000 条的绝对安全上限（`MAX_RECORDS`），并为上限提示补充「任务库记录已达上限」文案。现有 8,455 条归档记录不会再阻止新下载。
+  - 任务库维护：`server/storage.cjs` 新增 `backupTasks()`（用 SQLite `VACUUM INTO` 生成一致性快照到 `data/backups/tasks-<时间>.db`，校验 `integrity_check` 与记录数，保留最近 5 份）、`compactTasks()`（WAL checkpoint + VACUUM 压缩数据库文件）；`Queue.maintainTasks()` 经 RPC `maintain-tasks` 暴露，下载管理「更多操作 → 维护任务库」可一键备份并整理（只备份/整理，**不删记录、不动文件**）。
+  - 启动自动维护：任务库记录达到 8,000 条时，服务启动会自动做一次每日备份 + WAL 截断 + VACUUM 并写入日志 `[storage] 任务库自动维护：…`。
+  - 新增回归测试（归档历史不计入任务上限、维护生成可校验备份且记录/文件不变）；`npm test` 44 项通过。
 
 ## 0.1.18 修复（下载遇到临时取源失败后卡在失败，不像桌面版那样自动重试）
 

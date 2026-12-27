@@ -2,7 +2,7 @@ import { t, useLanguage, getLanguage } from '../i18n';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import useDialogKeyboard from './useDialogKeyboard';
 import './DownloadManager.css';
-import { Download, Trash2, RefreshCw, X, Film, Square, Folder, Zap, CheckSquare, Play, Pause, Layers, ChevronDown, ChevronRight } from './icons';
+import { Download, Trash2, RefreshCw, X, Film, Square, Folder, Zap, CheckSquare, Play, Pause, Layers, ChevronDown, ChevronRight, Database } from './icons';
 
 const STATUS_TEXT = {
   pending: '等待中',
@@ -992,6 +992,22 @@ function DownloadManager({ onNavigate, active = true }) {
           title={t("扫描下载目录，把磁盘上已有但列表里没有的文件补登记回来")}
         >
           <RefreshCw size={15} />{t("扫描下载目录")}</button>
+        <button
+          className="btn btn-outline"
+          onClick={async () => {
+            try {
+              showToast('正在备份并维护任务库…');
+              const r = await window.electronAPI.maintainTasks();
+              if (!r?.success) throw new Error(r?.error || '维护任务库失败');
+              await refresh();
+              await loadSeriesList();
+              const mb = Number(r.backup?.bytes) ? `（备份 ${(r.backup.bytes / 1048576).toFixed(1)} MB · ${r.backup.count} 条记录）` : '';
+              showToast(`任务库已备份并维护完成${mb}`);
+            } catch (error) { showToast(error.message || '维护任务库失败', 'error'); }
+          }}
+          title={t("备份任务库并整理数据库（保留全部下载记录、已下载分集与合并记录）")}
+        >
+          <Database size={15} />{t("维护任务库")}</button>
         </div></details>
         <button
           type="button"

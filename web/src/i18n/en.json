@@ -2135,5 +2135,9 @@
   "合并方式都保留原文件，只合并已下载分集，不自动补全，也不会把低清变成高清。": "All merge modes keep the original files, merge only downloaded episodes, never fill in missing episodes, and never turn low resolution into true HD.",
   "逐集检查实际文件，全部达到1080P才能开始；有低清分集请选快速或兼容合并。": "Checks each episode file; every episode must reach 1080P to start. If any episode is lower resolution, choose fast or compatible merge.",
   "必要时转为H.264/AAC，仍保留每段原分辨率，处理较慢；重编码会有轻微画质损失，仅在设备无法播放时使用。": "Converts to H.264/AAC when needed and keeps each segment's resolution; slower. Re-encoding loses a little quality, so use it only when your device cannot play the file.",
-  "优先无损拼接，保留每段原分辨率，部分设备可能不兼容。": "Joins without loss when possible and keeps each segment's resolution; some devices may not play it."
+  "优先无损拼接，保留每段原分辨率，部分设备可能不兼容。": "Joins without loss when possible and keeps each segment's resolution; some devices may not play it.",
+  "维护任务库": "Maintain task database",
+  "备份任务库并整理数据库（保留全部下载记录、已下载分集与合并记录）": "Back up the task database and compact it (keeps every download record, downloaded episode and merge record)",
+  "正在备份并维护任务库…": "Backing up and maintaining the task database…",
+  "维护任务库失败": "Failed to maintain the task database"
 }

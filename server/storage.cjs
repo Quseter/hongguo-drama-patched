@@ -10,7 +10,11 @@ const { parseSeriesTitle, safeSeriesName } = require('../core/native/title-meta'
 const ID = /^[a-f0-9-]{36}$/;
 const SERIES = /^\d{1,30}$/;
 const statuses = new Set(['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted']);
+// Visible task records (not archived) are capped at MAX_TASKS; archived completed records stay in the
+// library (已下载分集 / 合并) and only count toward the absolute MAX_RECORDS safety cap.
 const MAX_TASKS = 10000;
+const MAX_RECORDS = 50000;
+const BACKUP_KEEP = 5;
 const LEASE_MS = 60 * 1000;
 const CORRUPT = '任务记录损坏，已停止启动以保护记录';
 
@@ -65,9 +69,99 @@ class Storage {
       this.cleanupTemporary();
       this.migrateLegacyLayout();
       this.reconcileCompleted();
+      this.autoMaintain();
     } catch (error) {
       this.close();
       throw error;
+    }
+  }
+
+  // ── task database maintenance ───────────────────────────────────────────────
+  taskCounts() {
+    const total = this.db.prepare('SELECT count(*) AS n FROM tasks').get().n;
+    let archived = 0;
+    try {
+      archived = this.db.prepare("SELECT count(*) AS n FROM tasks WHERE json_extract(data, '$.archived') = 1").get().n;
+    } catch {
+      archived = this.db.prepare('SELECT data FROM tasks').all().filter(row => JSON.parse(row.data).archived === true).length;
+    }
+    return { total, archived, active: total - archived };
+  }
+
+  backupDir() {
+    const dir = path.join(this.dataRoot, 'backups');
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  pruneBackups(dir) {
+    try {
+      const files = fs.readdirSync(dir).filter(name => /^tasks-.*\.db$/.test(name)).sort();
+      for (const name of files.slice(0, Math.max(0, files.length - BACKUP_KEEP))) {
+        try { fs.rmSync(path.join(dir, name), { force: true }); } catch {}
+      }
+    } catch {}
+  }
+
+  // Consistent snapshot via VACUUM INTO (safe while WAL is active), verified before reporting success.
+  backupTasks() {
+    const dir = this.backupDir();
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+    let file = path.join(dir, `tasks-${stamp}.db`);
+    for (let i = 1; fs.existsSync(file); i += 1) file = path.join(dir, `tasks-${stamp}-${i}.db`);
+    this.db.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
+    const check = new DatabaseSync(file);
+    let ok = false;
+    let count = 0;
+    try {
+      ok = check.prepare('PRAGMA integrity_check').get()?.integrity_check === 'ok';
+      count = check.prepare('SELECT count(*) AS n FROM tasks').get().n;
+    } finally {
+      try { check.close(); } catch {}
+    }
+    if (!ok) {
+      try { fs.rmSync(file, { force: true }); } catch {}
+      throw fail('任务库备份校验失败');
+    }
+    this.pruneBackups(dir);
+    return { file: path.relative(this.dataRoot, file), bytes: fs.statSync(file).size, count };
+  }
+
+  // Flush the WAL and rebuild the file to reclaim space left by deleted/updated rows.
+  compactTasks() {
+    const sizeOf = () => { try { return fs.statSync(this.dbFile).size; } catch { return 0; } };
+    const before = sizeOf();
+    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    this.db.exec('VACUUM');
+    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    return { before, after: sizeOf() };
+  }
+
+  lastBackupAt(dir) {
+    let latest = 0;
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (!/^tasks-.*\.db$/.test(name)) continue;
+        try { latest = Math.max(latest, fs.statSync(path.join(dir, name)).mtimeMs); } catch {}
+      }
+    } catch {}
+    return latest;
+  }
+
+  // When the task database grows large, keep one verified daily backup and compact it on startup.
+  autoMaintain() {
+    try {
+      const counts = this.taskCounts();
+      if (counts.total < 8000) return;
+      const dir = this.backupDir();
+      const backup = Date.now() - this.lastBackupAt(dir) > 24 * 60 * 60 * 1000 ? this.backupTasks() : null;
+      const compacted = this.compactTasks();
+      const mb = bytes => (bytes / 1048576).toFixed(1);
+      console.log(`[storage] 任务库自动维护：共 ${counts.total} 条（已移除归档 ${counts.archived} 条）`
+        + (backup ? `，已备份到 ${backup.file}（${mb(backup.bytes)} MB，${backup.count} 条）` : '')
+        + `，数据库 ${mb(compacted.before)} MB → ${mb(compacted.after)} MB`);
+    } catch (error) {
+      console.warn(`[storage] 任务库自动维护失败：${error?.message || error}`);
     }
   }
 
@@ -114,7 +208,7 @@ class Storage {
     const stat = fs.lstatSync(this.stateFile);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 32 * 1024 * 1024) throw fail('任务记录文件无效');
     let state; try { state = JSON.parse(fs.readFileSync(this.stateFile, 'utf8')); } catch { throw fail(CORRUPT); }
-    if (state.version !== 1 || !Array.isArray(state.tasks) || state.tasks.length > MAX_TASKS) throw fail(CORRUPT);
+    if (state.version !== 1 || !Array.isArray(state.tasks) || state.tasks.length > MAX_RECORDS) throw fail(CORRUPT);
     const seen = new Set();
     for (const task of state.tasks) {
       validateTask(task, seen);
@@ -449,8 +543,9 @@ class Storage {
   save() { this.checkDataRoot(); }
   add(tasks) {
     this.tx(() => {
-      const count = this.db.prepare('SELECT count(*) AS n FROM tasks').get().n;
-      if (count + tasks.length > MAX_TASKS) throw fail('任务已达上限，请备份后维护任务库', 409);
+      const counts = this.taskCounts();
+      if (counts.active + tasks.length > MAX_TASKS) throw fail('任务已达上限，请备份后维护任务库', 409);
+      if (counts.total + tasks.length > MAX_RECORDS) throw fail('任务库记录已达上限，请备份后维护任务库', 409);
       for (const task of tasks) this.insert(task);
       this.save();
     });
