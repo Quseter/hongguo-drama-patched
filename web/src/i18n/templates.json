@@ -280,5 +280,8 @@
   "第 {0} 集已加入下载队列（同步下载弹幕）": "Episode {0} added to download queue (with danmaku)",
   "第 {0} 集已在队列中（同步下载弹幕）": "Episode {0} is already in queue (with danmaku)",
   "已将 {0} 集加入下载队列（同步下载弹幕）": "Queued {0} episodes (with danmaku)",
-  "已把 {0} 集加入下载队列（同步下载弹幕）": "Queued {0} episodes (with danmaku)"
+  "已把 {0} 集加入下载队列（同步下载弹幕）": "Queued {0} episodes (with danmaku)",
+  "已成功将 {0} 集提交至下载队列（另有 {1} 集已按新剧名重命名）！点击下方按钮跳转至“下载管理”查看实时进度。": "Queued {0} episodes (and renamed {1} downloaded files to the corrected name). Open Downloads below for progress.",
+  "已按新的剧名/季号重命名 {0} 集已下载文件，无需重新下载；可在“下载管理”或“已下载分集”查看。": "Renamed {0} downloaded files to the corrected name/season — no re-download needed. Check Downloads or Downloaded episodes.",
+  "所选 {0} 集已经下载完成，无需重复下载；如需更改剧名或季号，请在确认页修改“剧集名称/季号/偏移量”后再提交。": "The selected {0} episodes are already downloaded. To change the title or season, edit 剧集名称 / 季号 / 偏移量 in the confirmation dialog and submit again."
 }

@@ -318,7 +318,7 @@ test('http: download channels, task events, signed file URLs with range support'
     };
 
     const queued = await call('hongguo-download-batch', [{ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1, title: '开端' }, { vid: '1002', vid_index: 2, title: '发展' }], quality: 'auto' }]);
-    assert.deepEqual(queued, { success: true, count: 2, requested: 2 });
+    assert.deepEqual(queued, { success: true, count: 2, requested: 2, reused: 0, renamed: 0 });
 
     const status0 = await call('get-queue-status');
     assert.equal(status0.queued, 2);
@@ -769,4 +769,53 @@ test('maintenance: backup + compact keeps records and archived history does not 
     assert.equal(queue.archiveTasks(ids).success, true);
     const listed = queue.listTasks();
     assert.equal(listed.filter(task => task.archived === true && task.hongguoInfo?.series_id === '123').length, 2);
+});
+
+test('enqueue: corrected name/season renames finished files, restores archived records and re-downloads missing ones', async t => {
+    const { store, queue } = setup(t);
+    const title = '全球杀机:我在宿舍杀穿诡异第五季';
+    await queue.enqueue({ seriesId: '123', seriesTitle: title, episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }], quality: 'auto' });
+    queue.drain();
+    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
+    const first = store.tasks.find(task => task.vid === '1001');
+    const second = store.tasks.find(task => task.vid === '1002');
+    const ids = [first.id, second.id];
+    // ASCII colon in the API title becomes the full-width "：" so this season shares the show's folder.
+    assert.equal(store.metaOf(first).seriesName, '全球杀机：我在宿舍杀穿诡异');
+    const oldShowDir = path.dirname(path.dirname(store.output(first)));
+    assert.ok(store.output(first).includes('全球杀机：我在宿舍杀穿诡异'));
+
+    // Same name/season again: fully reused, no re-download.
+    const same = await queue.enqueue({ seriesId: '123', seriesTitle: title, episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }], quality: 'auto' });
+    assert.equal(same.added, 0);
+    assert.equal(same.reused, 2);
+    assert.equal(same.renamed, 0);
+
+    // Re-submitting an archived (removed from 下载任务) completed episode brings it back into view.
+    assert.equal(queue.archiveTasks(ids).success, true);
+    const restored = await queue.enqueue({ seriesId: '123', seriesTitle: title, episodes: [{ vid: '1001', vid_index: 1 }], quality: 'auto' });
+    assert.equal(restored.reused, 1);
+    assert.equal(store.get(ids[0]).archived, undefined);
+
+    // Corrected name: one finished file is moved to the new path, the missing one is re-downloaded and both records leave the archive.
+    assert.equal(queue.archiveTasks(ids).success, true);
+    fs.rmSync(store.output(first));
+    const corrected = await queue.enqueue({
+        seriesId: '123', seriesTitle: title, seriesName: '改过的剧名', season: 5, episodeOffset: 0,
+        episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }], quality: 'auto',
+    });
+    assert.equal(corrected.renamed, 1, 'the finished file is renamed to the corrected path');
+    assert.equal(corrected.added, 1, 'the missing file is queued again');
+    assert.equal(corrected.requeued, 1);
+    queue.drain();
+    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
+    const moved = store.get(ids[1]), redownloaded = store.get(ids[0]);
+    assert.equal(moved.archived, undefined);
+    assert.equal(redownloaded.archived, undefined);
+    assert.ok(store.output(moved).includes('改过的剧名'));
+    assert.ok(store.output(redownloaded).includes('改过的剧名'));
+    assert.equal(store.artifact(moved).stat.size > 0, true);
+    assert.equal(fs.readFileSync(store.output(redownloaded), 'utf8'), 'fake-video:1001');
+    assert.equal(fs.existsSync(oldShowDir), false, 'the old empty show folder is cleaned up');
+    assert.equal(queue.listTasks().filter(task => task.archived !== true).length, 2);
 });

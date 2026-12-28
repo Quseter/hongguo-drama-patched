@@ -53,8 +53,11 @@ function parseSeriesTitle(title) {
 
 function safeSeriesName(value) {
   // Keep full-width punctuation such as ： intact (only ASCII path-hostile characters are replaced).
+  // Titles from the API often use an ASCII colon ("全球杀机:我在宿舍杀穿诡异"); map it to the full-width
+  // colon instead of "_" so the same show keeps one folder name across seasons.
   return String(value ?? '未命名短剧')
-    .replace(/[\x00-\x1f\x7f/\\:*?"<>|]/g, '_')
+    .replace(/:/g, '：')
+    .replace(/[\x00-\x1f\x7f/\\*?"<>|]/g, '_')
     .replace(/\s+/g, ' ')
     .replace(/^\.+|[. ]+$/g, '')
     .slice(0, 60) || '未命名短剧';

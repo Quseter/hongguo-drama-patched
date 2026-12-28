@@ -214,7 +214,7 @@ function createHandlers({ settings, search, media, dataRoot, downloadRoot, versi
                 ? { vid: ep.vid, vid_index: ep.vid_index, title: ep.title, cover: ep.cover, locked: ep.locked }
                 : ep));
             const result = await queue.enqueue({ seriesId, seriesTitle, episodes: trimmed, quality, seriesName, season, episodeOffset });
-            return { success: true, count: result.added, requested: episodes.length };
+            return { success: true, count: result.added, requested: episodes.length, reused: result.reused || 0, renamed: result.renamed || 0 };
         } catch (error) {
             return { success: false, error: errorText(error) };
         }

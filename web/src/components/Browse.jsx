@@ -534,7 +534,16 @@ function Browse({ onNavigate, active = true }) {
         ...meta,
       });
       if (res && res.success) {
-        showToast(`已加入下载队列：${res.count} 集`);
+        const count = Number(res.count) || 0;
+        const renamed = Number(res.renamed) || 0;
+        const reused = Number(res.reused) || 0;
+        showToast(count > 0
+          ? `已加入下载队列：${count} 集${renamed > 0 ? `（另有 ${renamed} 集已按新剧名重命名）` : ''}`
+          : renamed > 0
+            ? `已按新的剧名/季号重命名 ${renamed} 集已下载文件`
+            : reused > 0
+              ? `所选 ${reused} 集已经下载完成，无需重复下载`
+              : '已加入下载队列：0 集');
         // A stale success must not close a newer drawer or force navigation after the
         // user closed the detail, opened another series, or left the page.
         if (request === detailRequest.current) {

@@ -162,7 +162,7 @@ test('rpc bridge: large download submissions fit the RPC body limit, oversized b
     const accepted = await post(full);
     assert.equal(accepted.status, 200);
     assert.equal(accepted.body.success, true);
-    assert.deepEqual(accepted.body.result, { success: true, count: 300, requested: 300 });
+    assert.deepEqual(accepted.body.result, { success: true, count: 300, requested: 300, reused: 0, renamed: 0 });
 
     const oversized = await post({ seriesId: '123', seriesTitle: '长剧', episodes: [], padding: 'x'.repeat(17 * 1024 * 1024) });
     assert.equal(oversized.status, 413);

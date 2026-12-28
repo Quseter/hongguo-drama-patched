@@ -6,7 +6,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { fail, safeError, numericId, safeTitle } = require('./storage.cjs');
 const { normalizeDownloadQuality } = require('../core/native/download-quality');
-const { normalizeDownloadMeta } = require('../core/native/title-meta');
+const { normalizeDownloadMeta, safeSeriesName } = require('../core/native/title-meta');
 const { downloadTaskView } = require('../core/native/download-task-view');
 
 const MAX_EPISODES = 1000;
@@ -531,7 +531,7 @@ class Queue {
     for (const task of this.store.tasks) {
       if (task.type !== 'download' || String(task.seriesId) !== canonicalSeriesId) continue;
       const taskMeta = this.store.metaOf(task);
-      if (taskMeta.seriesName !== safeTitle(meta.seriesName) || taskMeta.season !== meta.season) continue;
+      if (taskMeta.seriesName !== safeSeriesName(meta.seriesName) || taskMeta.season !== meta.season) continue;
       existingWidth = Math.max(existingWidth, Number(task.episodeWidth) || 0);
       maxExistingEpisode = Math.max(maxExistingEpisode, (Number(task.episodeIndex) || 0) + meta.episodeOffset);
     }
@@ -539,14 +539,20 @@ class Queue {
     const episodeWidth = Math.max(2, existingWidth, String(Math.max(1, totalEpisodes + meta.episodeOffset, maxExistingEpisode)).length);
     const now = new Date().toISOString();
 
-    let added, tasks;
+    let added, tasks, requeued = 0, renamed = 0, reused = 0;
     try {
-      ({ added, tasks } = this.store.tx(() => {
+      ({ added, tasks, requeued, renamed, reused } = this.store.tx(() => {
         const all = this.store.tasks;
         const activeCount = all.reduce((count, task) => count + (task.archived === true ? 0 : 1), 0);
         if (activeCount + chosen.length > MAX_TASKS) throw fail('任务已达上限，请备份后维护任务库', 409);
         if (all.length + chosen.length > MAX_RECORDS) throw fail('任务库记录已达上限，请备份后维护任务库', 409);
         const added = [], tasks = [];
+        let requeued = 0, renamed = 0, reused = 0;
+        const desiredSeriesName = safeSeriesName(meta.seriesName);
+        const metaOfTask = task => {
+          const current = this.store.metaOf(task);
+          return { changed: current.seriesName !== desiredSeriesName || current.season !== meta.season || current.episodeOffset !== meta.episodeOffset, current };
+        };
         for (const ep of chosen) {
           const activeDifferent = all.find(task => task.type === 'download' && String(task.seriesId) === canonicalSeriesId
             && task.vid === ep.vid && task.quality !== requestedQuality && ['queued', 'running'].includes(task.status));
@@ -554,23 +560,45 @@ class Queue {
           let existing = all.find(task => task.type === 'download' && String(task.seriesId) === canonicalSeriesId
             && task.vid === ep.vid && task.quality === requestedQuality && ['queued', 'running', 'completed'].includes(task.status));
           if (existing?.status === 'completed') {
+            const { changed: metaChanged } = metaOfTask(existing);
             let valid = true;
             try { this.store.artifact(existing); } catch (error) {
               if (error.code !== 'ARTIFACT_INVALID') throw error;
               valid = false;
             }
-            if (valid) {
+            if (valid && metaChanged) {
+              // The confirmed 剧名/季号/偏移 changed: move the finished file to the corrected path instead of re-downloading.
+              if (this.relocateCompleted(existing, {
+                seriesTitle: canonicalTitle, seriesName: meta.seriesName, season: meta.season,
+                episodeOffset: meta.episodeOffset, episodeTotal, episodeWidth,
+              })) {
+                delete existing.archived; delete existing.archivedAt;
+                existing.updatedAt = now;
+                this.store.write(existing);
+                renamed += 1;
+                tasks.push(existing);
+                continue;
+              }
+            } else if (valid) {
               // Re-requesting an episode that was removed from the task list brings it back into view.
               if (existing.archived === true) { delete existing.archived; delete existing.archivedAt; existing.updatedAt = now; this.store.write(existing); }
-              tasks.push(existing); continue;
+              reused += 1;
+              tasks.push(existing);
+              continue;
             }
+            // Missing/corrupt file, or the rename failed: re-download at the confirmed name/season/offset,
+            // and bring the record back into the visible task list (never leave it archived).
             this.store.quarantineArtifact(existing);
             Object.assign(existing, {
               status: 'queued', progress: 0, error: '', artifact: null, updatedAt: now,
               seriesTitle: canonicalTitle, seriesName: meta.seriesName, season: meta.season,
               episodeOffset: meta.episodeOffset, episodeTotal, episodeWidth,
             });
+            delete existing.archived; delete existing.archivedAt;
+            delete existing.retryAt; delete existing.sourceRetries; delete existing.sourceRetryLimit;
             this.store.write(existing);
+            requeued += 1;
+            added.push(existing);
             tasks.push(existing);
             continue;
           }
@@ -579,7 +607,10 @@ class Queue {
               const updates = { seriesTitle: canonicalTitle, seriesName: meta.seriesName, season: meta.season, episodeOffset: meta.episodeOffset, episodeTotal, episodeWidth };
               let dirty = false;
               for (const [key, value] of Object.entries(updates)) if (existing[key] !== value) { existing[key] = value; dirty = true; }
+              if (existing.archived === true) { delete existing.archived; delete existing.archivedAt; dirty = true; }
               if (dirty) this.store.write(existing);
+            } else if (existing.status === 'running' && metaOfTask(existing).changed) {
+              throw fail('该集正在下载，如需修改剧名、季号或偏移量请先停止后再重新提交', 409);
             }
             tasks.push(existing); continue;
           }
@@ -593,15 +624,15 @@ class Queue {
           this.store.insert(task);
           added.push(task); tasks.push(task);
         }
-        if (added.length) this.store.save();
-        return { added, tasks };
+        if (added.length || renamed) this.store.save();
+        return { added, tasks, requeued, renamed, reused };
       }));
     } catch (error) {
       if (error?.status) throw error;
       throw queueError(error);
     }
     for (const task of added) this.emit('download-task-added', this.taskView(task));
-    if (added.length) this.emit('download-queue-changed', {});
+    if (added.length || renamed) this.emit('download-queue-changed', {});
     if (this.autoStart && added.length) setImmediate(() => this.drain());
     if (this.artifacts) {
       try {
@@ -612,7 +643,56 @@ class Queue {
         });
       } catch (error) { console.warn(`[nfo] 调度失败：${error?.message || error}`); }
     }
-    return { tasks: tasks.map(task => this.taskView(task)), added: added.length, requested: chosen.length };
+    return { tasks: tasks.map(task => this.taskView(task)), added: added.length, requested: chosen.length, requeued, renamed, reused };
+  }
+
+  // Move a completed download to the path for a corrected 剧名 / 季号 / 偏移量 and refresh its fingerprint.
+  relocateCompleted(task, updated) {
+    try {
+      const source = this.store.output(task);
+      const stat = fs.lstatSync(source);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 1) return false;
+      const target = this.store.filePath({ ...task, ...updated });
+      let backup = null;
+      if (source !== target) {
+        this.store.ensureDirectory(path.relative(this.store.root, path.dirname(target)));
+        if (fs.existsSync(target)) {
+          const targetStat = fs.lstatSync(target);
+          if (!targetStat.isFile() || targetStat.isSymbolicLink()) return false;
+          backup = `${target}.old-${crypto.randomUUID().slice(0, 8)}`;
+          fs.renameSync(target, backup);
+        }
+        try {
+          fs.renameSync(source, target);
+        } catch (error) {
+          if (backup) { try { fs.renameSync(backup, target); } catch {} }
+          throw error;
+        }
+        if (backup) { try { fs.rmSync(backup, { force: true }); } catch {} }
+      }
+      const moved = fs.lstatSync(target);
+      Object.assign(task, updated, { artifact: `${moved.dev}:${moved.ino}:${moved.size}:${moved.mtimeMs}:${moved.ctimeMs}` });
+      this.cleanupMovedSource(source, target);
+      return true;
+    } catch (error) {
+      console.warn(`[queue] 重命名已下载文件失败：${error?.code || error?.message || error}`);
+      return false;
+    }
+  }
+
+  // Remove the now-empty old season folder and old show folder if only poster/NFO remain.
+  cleanupMovedSource(source, target) {
+    if (!source || !target || source === target) return;
+    try { fs.rmdirSync(path.dirname(source)); } catch {}
+    try {
+      const showDir = path.dirname(path.dirname(source));
+      if (path.resolve(showDir) === path.resolve(this.store.root)) return;
+      const entries = fs.readdirSync(showDir, { withFileTypes: true });
+      if (entries.some(entry => entry.isDirectory() || entry.isSymbolicLink())) return;
+      if (entries.some(entry => !/^poster\.[A-Za-z0-9]+$/.test(entry.name) && entry.name !== 'tvshow.nfo' && entry.name !== 'season.nfo')) return;
+      for (const entry of entries) fs.rmSync(path.join(showDir, entry.name), { force: true });
+      fs.rmdirSync(showDir);
+    } catch {}
   }
 
   // Startup backfill: existing downloads from older versions also get poster / nfo files.

@@ -444,7 +444,20 @@ function HongguoDownload({ onNavigate, active = true }) {
             if (isCurrent()) setExportSettingsNote(`导出选项未保存：${error.message || '请稍后重试'}；本次视频已提交，文字导出不受影响。`);
           });
         }
-        if (isCurrent()) setSuccessMsg(`已成功将 ${res.count} 集提交至下载队列！点击下方按钮跳转至“下载管理”查看实时进度。`);
+        if (isCurrent()) {
+          const count = Number(res.count) || 0;
+          const renamed = Number(res.renamed) || 0;
+          const reused = Number(res.reused) || 0;
+          if (count > 0) {
+            setSuccessMsg(`已成功将 ${count} 集提交至下载队列${renamed > 0 ? `（另有 ${renamed} 集已按新剧名重命名）` : ''}！点击下方按钮跳转至“下载管理”查看实时进度。`);
+          } else if (renamed > 0) {
+            setSuccessMsg(`已按新的剧名/季号重命名 ${renamed} 集已下载文件，无需重新下载；可在“下载管理”或“已下载分集”查看。`);
+          } else if (reused > 0) {
+            setSuccessMsg(`所选 ${reused} 集已经下载完成，无需重复下载；如需更改剧名或季号，请在确认页修改“剧集名称/季号/偏移量”后再提交。`);
+          } else {
+            setSuccessMsg(`已成功将 ${count} 集提交至下载队列！点击下方按钮跳转至“下载管理”查看实时进度。`);
+          }
+        }
       } else if (isCurrent()) {
         textExportRequest.current = null;
         setExportNote('');

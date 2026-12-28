@@ -50,8 +50,11 @@ export function parseSeriesTitle(title) {
 }
 
 export function safeSeriesName(value) {
+  // Mirror of core/native/title-meta.js: ASCII ":" becomes the full-width "：" so titles such as
+  // "全球杀机:我在宿舍杀穿诡异第五季" share the same folder as the other seasons.
   return String(value ?? '未命名短剧')
-    .replace(/[\x00-\x1f\x7f/\\:*?"<>|]/g, '_')
+    .replace(/:/g, '：')
+    .replace(/[\x00-\x1f\x7f/\\*?"<>|]/g, '_')
     .replace(/\s+/g, ' ')
     .replace(/^\.+|[. ]+$/g, '')
     .slice(0, 60) || '未命名短剧';
