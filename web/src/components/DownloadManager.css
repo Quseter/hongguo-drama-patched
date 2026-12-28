@@ -582,14 +582,17 @@
 }
 
 /* 合并整部剧（多选）：左右双栏（左：选择剧集；右：合并队列） */
-.dm-merge-dialog { width: min(880px, 96vw); max-height: 90vh; overflow: auto; padding: 24px 26px 22px; }
+/* 合并整部剧弹窗：占满可用视口（标题/底部按钮固定，中间左右两栏各自滚动，矮屏和手机也能看全） */
+.dm-merge-dialog { display: flex; flex-direction: column; width: min(1040px, calc(100vw - 32px)); max-width: none; height: min(86vh, 840px); max-height: calc(100vh - 32px); overflow: hidden; padding: 22px 26px 20px; }
+.dm-merge-dialog > .player-confirm-title { flex-shrink: 0; margin-bottom: 10px; }
+.dm-merge-dialog > .player-confirm-msg { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: auto; }
 .dm-merge-title { color: var(--accent); font-size: 18px; font-weight: 700; gap: 8px; }
-.dm-merge-desc { margin: 0 0 14px; color: var(--text-secondary); font-size: 13px; line-height: 1.7; }
-.dm-merge-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; align-items: stretch; }
-.dm-merge-columns .dm-merge-panel { display: flex; flex-direction: column; margin: 0; padding: 12px; min-height: 340px; max-height: 44vh; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-inset); }
+.dm-merge-desc { flex-shrink: 0; margin: 0 0 12px; color: var(--text-secondary); font-size: 13px; line-height: 1.7; }
+.dm-merge-columns { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; align-items: stretch; }
+.dm-merge-columns .dm-merge-panel { display: flex; flex-direction: column; margin: 0; padding: 12px; min-height: 0; max-height: none; overflow: hidden; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-inset); }
 .dm-merge-panel-title { flex-shrink: 0; margin: 0 0 8px; font-size: 14px; font-weight: 700; color: var(--text-primary); }
 .dm-merge-pool-list { flex: 1; min-height: 0; max-height: none; overflow: auto; padding-right: 2px; gap: 2px; }
-.dm-merge-pool-row { flex-shrink: 0; gap: 9px; padding: 8px 6px; border-radius: 8px; }
+.dm-merge-pool-row { flex-shrink: 0; gap: 9px; padding: 9px 6px; border-radius: 8px; }
 .dm-merge-pool-row input { width: 15px; height: 15px; }
 .dm-merge-pool-name { font-weight: 500; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dm-merge-pool-count { margin-left: auto; color: var(--text-tertiary); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -598,12 +601,12 @@
 .dm-merge-picked .dm-merge-empty { flex: 1; margin: 2px 0; color: var(--text-tertiary); font-size: 13px; }
 .dm-merge-picked .dm-merge-queue { flex: 1; min-height: 0; overflow: auto; }
 .dm-merge-picked .dm-merge-queue-row { border: 1px solid var(--border); padding: 8px 8px; }
-.dm-merge-note { margin: 14px 0 10px; color: var(--text-secondary); font-size: 12.5px; }
-.dm-merge-delete { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-inset); }
-.dm-merge-hint { margin: 0; color: var(--text-tertiary); font-size: 12px; }
-.dm-merge-foot { margin-top: 16px; }
+.dm-merge-note { flex-shrink: 0; margin: 12px 0 8px; color: var(--text-secondary); font-size: 12.5px; }
+.dm-merge-delete { flex-shrink: 0; display: flex; align-items: center; gap: 8px; margin: 0 0 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-inset); }
+.dm-merge-hint { flex-shrink: 0; margin: 0; color: var(--text-tertiary); font-size: 12px; }
+.dm-merge-foot { flex-shrink: 0; margin-top: 14px; }
 @media (max-width: 680px) {
-  .dm-merge-dialog { padding: 18px 16px 16px; }
-  .dm-merge-columns { grid-template-columns: 1fr; }
-  .dm-merge-columns .dm-merge-panel { min-height: 170px; max-height: 30vh; }
+  .dm-merge-dialog { width: calc(100vw - 20px); height: auto; max-height: calc(100vh - 20px); padding: 16px 14px 14px; }
+  .dm-merge-columns { flex: initial; grid-template-columns: 1fr; }
+  .dm-merge-columns .dm-merge-panel { min-height: 160px; max-height: 32vh; }
 }
