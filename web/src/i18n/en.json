@@ -2142,5 +2142,11 @@
   "维护任务库失败": "Failed to maintain the task database",
   "已合并": "Merged",
   "已合并：{0}": "Merged: {0}",
-  "合集版": "collection"
+  "合集版": "collection",
+  "搜索剧名、季号或集数（如：从欺骗神明 第5集）": "Search title, season or episode (e.g. 从欺骗神明 第5集)",
+  "搜索已下载分集": "Search downloaded episodes",
+  "清空搜索": "Clear search",
+  "匹配 {0} / {1} 集": "{0} of {1} episodes match",
+  "没有找到匹配的已下载分集": "No downloaded episodes match",
+  "换个剧名或集数试试，多个关键词用空格分隔。": "Try another title or episode number; separate multiple keywords with spaces."
 }

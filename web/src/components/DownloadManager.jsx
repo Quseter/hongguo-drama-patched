@@ -2,7 +2,7 @@ import { t, useLanguage, getLanguage } from '../i18n';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import useDialogKeyboard from './useDialogKeyboard';
 import './DownloadManager.css';
-import { Download, Trash2, RefreshCw, X, Film, Square, Folder, Zap, CheckSquare, Play, Pause, Layers, ChevronDown, ChevronRight, Database } from './icons';
+import { Download, Trash2, RefreshCw, X, Film, Square, Folder, Zap, CheckSquare, Play, Pause, Layers, ChevronDown, ChevronRight, Database, Search } from './icons';
 
 const STATUS_TEXT = {
   pending: '等待中',
@@ -138,6 +138,7 @@ function DownloadManager({ onNavigate, active = true }) {
   const [mergeSelection, setMergeSelection] = useState([]); // ordered [{ seriesId, seriesTitle, taskIds? }]
   const [mergePicking, setMergePicking] = useState(false);
   const [filePage, setFilePage] = useState(1);
+  const [fileQuery, setFileQuery] = useState('');
   const [expandedGroups, setExpandedGroups] = useState(new Set());
   const [fileSelected, setFileSelected] = useState(new Set());
   const [confirmAsk, setConfirmAsk] = useState(null); // 删除确认（可勾选删除本地文件）
@@ -784,11 +785,34 @@ function DownloadManager({ onNavigate, active = true }) {
       const bySeries = String(a.hongguoInfo?.series_id || '').localeCompare(String(b.hongguoInfo?.series_id || ''), 'zh-CN', { numeric: true });
       return bySeries || (Number(a.hongguoInfo?.vid_index) || 0) - (Number(b.hongguoInfo?.vid_index) || 0);
     }), [tasks]);
-  const filePageCount = Math.max(1, Math.ceil(completedTasks.length / PAGE_SIZE));
+  // 已下载分集搜索：按剧名、季号、集号、SxxExx、文件名匹配，多个关键词用空格分隔（需全部命中）。
+  const fileQueryTerms = useMemo(() => fileQuery.trim().toLowerCase().split(/\s+/).filter(Boolean), [fileQuery]);
+  const filteredFiles = useMemo(() => {
+    if (!fileQueryTerms.length) return completedTasks;
+    return completedTasks.filter((task) => {
+      const info = task.hongguoInfo || {};
+      const epIndex = Number(info.vid_index) || 0;
+      const season = Number(info.season) || 0;
+      const seasonCode = String(season || 1).padStart(2, '0');
+      const ep = String(epIndex);
+      const epCode = `S${seasonCode}E${ep.padStart(2, '0')}`;
+      const text = [
+        info.series_title || '',
+        info.series_name || '',
+        season ? `第${season}季 第${seasonCode}季 S${seasonCode}` : '',
+        epIndex ? `第${ep}集 第${ep.padStart(3, '0')}集 ${ep.padStart(2, '0')} ${epCode}` : '',
+        info.episode_code || '',
+        task.title || '',
+        task.filename || '',
+      ].join(' ').toLowerCase();
+      return fileQueryTerms.every(term => text.includes(term));
+    });
+  }, [completedTasks, fileQueryTerms]);
+  const filePageCount = Math.max(1, Math.ceil(filteredFiles.length / PAGE_SIZE));
   const currentFilePage = Math.min(filePage, filePageCount);
   const visibleFiles = useMemo(
-    () => completedTasks.slice((currentFilePage - 1) * PAGE_SIZE, currentFilePage * PAGE_SIZE),
-    [completedTasks, currentFilePage],
+    () => filteredFiles.slice((currentFilePage - 1) * PAGE_SIZE, currentFilePage * PAGE_SIZE),
+    [filteredFiles, currentFilePage],
   );
   const fileAllSelected = visibleFiles.length > 0 && visibleFiles.every(task => fileSelected.has(task.id));
   const toggleFileSelect = (id) => setFileSelected((prev) => {
@@ -1149,6 +1173,25 @@ function DownloadManager({ onNavigate, active = true }) {
             </div>
           ) : (
             <>
+              <div className="dm-files-search">
+                <div className="dm-files-search-box">
+                  <Search size={15} />
+                  <input
+                    type="search"
+                    className="input-field dm-files-search-input"
+                    value={fileQuery}
+                    placeholder={t("搜索剧名、季号或集数（如：从欺骗神明 第5集）")}
+                    aria-label={t("搜索已下载分集")}
+                    onChange={(event) => { setFileQuery(event.target.value); setFilePage(1); }}
+                  />
+                  {fileQuery && (
+                    <button type="button" className="icon-btn dm-files-search-clear" title={t("清空搜索")} aria-label={t("清空搜索")} onClick={() => { setFileQuery(''); setFilePage(1); }}>
+                      <X size={14} />
+                    </button>
+                  )}
+                </div>
+                {fileQueryTerms.length > 0 && <span className="dm-files-search-count">{t("匹配 {0} / {1} 集", [filteredFiles.length, completedTasks.length])}</span>}
+              </div>
               <div className="dm-files-bar">
                 <button type="button" className="btn btn-outline btn-sm" onClick={toggleFilePage}>
                   <CheckSquare size={15} />{t(fileAllSelected ? '取消全选' : '全选本页')}
@@ -1159,8 +1202,16 @@ function DownloadManager({ onNavigate, active = true }) {
                 <button type="button" className="btn btn-outline btn-sm" onClick={deleteFileSelected} disabled={fileSelected.size === 0}>
                   <Trash2 size={15} />{t("删除所选（")}{fileSelected.size}{t(" 项）")}
                 </button>
-                <span className="dm-files-summary">{t("共 ")}{completedTasks.length}{t(" 集")}{fileSelected.size > 0 ? ` · 已选 ${fileSelected.size} 集（跨页保留）` : ''}</span>
+                <span className="dm-files-summary">{t("共 ")}{completedTasks.length}{t(" 集")}{fileQueryTerms.length > 0 ? ` · 匹配 ${filteredFiles.length} 集` : ''}{fileSelected.size > 0 ? ` · 已选 ${fileSelected.size} 集（跨页保留）` : ''}</span>
               </div>
+              {filteredFiles.length === 0 ? (
+                <div className="dm-empty dm-files-empty">
+                  <Search size={34} />
+                  <p>{t("没有找到匹配的已下载分集")}</p>
+                  <p className="dm-empty-sub">{t("换个剧名或集数试试，多个关键词用空格分隔。")}</p>
+                  <button type="button" className="btn btn-outline btn-sm" onClick={() => { setFileQuery(''); setFilePage(1); }}>{t("清空搜索")}</button>
+                </div>
+              ) : (
               <div className="dm-files-list">
                 {visibleFiles.map((task) => {
                   const checked = fileSelected.has(task.id);
@@ -1189,6 +1240,7 @@ function DownloadManager({ onNavigate, active = true }) {
                   );
                 })}
               </div>
+              )}
               {filePageCount > 1 && (
                 <div className="dm-pagination">
                   <span>{t("第 {0} / {1} 页", [currentFilePage, filePageCount])}</span>

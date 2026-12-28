@@ -2281,5 +2281,52 @@ async function mount(file, api, props = {}, storage = null) {
     } finally { ui.unmount(); }
   });
 
+  await test('downloaded episodes tab filters by series, season and episode number', async () => {
+    const makeTask = (id, seriesId, seriesTitle, seriesName, season, index) => ({
+      id, type: 'hongguo', title: `《${seriesTitle}》第${season}季 第${String(index).padStart(2, '0')}集`, filename: `${seriesName}S${String(season).padStart(2, '0')}E${String(index).padStart(2, '0')}.mp4`,
+      status: 'completed', progress: 100, receivedBytes: 0, totalBytes: 1024, startTime: index,
+      hongguoInfo: { vid: `v${id}`, series_id: seriesId, series_title: seriesTitle, series_name: seriesName, season, vid_index: index },
+      videoInfo: { cover: '' },
+    });
+    const tasks = [
+      makeTask('f1', 'A', '从欺骗神明开始第五季', '从欺骗神明开始', 5, 5),
+      makeTask('f2', 'A', '从欺骗神明开始第五季', '从欺骗神明开始', 5, 12),
+      makeTask('f3', 'B', '全球杀机：我在宿舍杀穿诡异第五季', '全球杀机：我在宿舍杀穿诡异', 5, 3),
+    ];
+    const ui = await mount('DownloadManager', {
+      getDownloadTasks: async () => tasks,
+      getSeriesList: async () => [],
+      getMergeTasks: async () => [],
+    });
+    try {
+      await ui.flush();
+      ui.button('已下载分集').props.onClick();
+      ui.render();
+      const rows = () => ui.nodes().filter(n => typeof n.props.className === 'string' && n.props.className.includes('dm-file-row'));
+      const textOf = n => typeof n === 'string' || typeof n === 'number' ? String(n) : (n?.children || []).map(textOf).join('');
+      assert.equal(rows().length, 3, 'all downloaded episodes are listed by default');
+      const input = () => ui.find(n => n.type === 'input' && n.props['aria-label'] === '搜索已下载分集');
+      assert.equal(input().props.value, '');
+      assert.ok(String(input().props.placeholder).includes('搜索剧名、季号或集数'), 'search box is shown in the downloaded tab');
+      input().props.onChange({ target: { value: '全球杀机' } }); ui.render();
+      assert.equal(rows().length, 1);
+      assert.ok(textOf(rows()[0]).includes('全球杀机：我在宿舍杀穿诡异第五季'));
+      assert.ok(ui.text().includes('匹配 1 / 3 集'));
+      assert.ok(ui.text().includes('匹配 1 集'));
+      input().props.onChange({ target: { value: '第五季 第12集' } }); ui.render();
+      assert.equal(rows().length, 1, 'multiple keywords are combined with AND');
+      assert.ok(textOf(rows()[0]).includes('第012集'));
+      input().props.onChange({ target: { value: 'S05E03' } }); ui.render();
+      assert.equal(rows().length, 1, 'SxxExx codes match the episode');
+      assert.ok(textOf(rows()[0]).includes('全球杀机'));
+      input().props.onChange({ target: { value: '不存在的剧' } }); ui.render();
+      assert.equal(rows().length, 0);
+      assert.ok(ui.text().includes('没有找到匹配的已下载分集'));
+      ui.button('清空搜索').props.onClick(); ui.render();
+      assert.equal(rows().length, 3, 'clearing the search restores every episode');
+      assert.equal(input().props.value, '');
+    } finally { ui.unmount(); }
+  });
+
   process.exitCode = failures ? 1 : 0;
 })();
