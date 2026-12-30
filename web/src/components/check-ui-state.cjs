@@ -2250,7 +2250,7 @@ async function mount(file, api, props = {}, storage = null) {
       { series_id: 'B', series_title: '剧乙', series_name: '剧乙', season: 1, completed: 1, total: 1, episodes: [] },
     ];
     const merges = [
-      { id: 'm1', seriesId: 'A', seriesName: '剧甲', season: 1, status: 'completed', outputName: '剧甲S01E01.mp4', endTime: Date.now() - 60000 },
+      { id: 'm1', seriesId: 'A', seriesName: '剧甲', season: 1, status: 'completed', outputName: '剧甲S00E01.mp4', endTime: Date.now() - 60000 },
       { id: 'm2', seriesId: 'B', seriesName: '剧乙', season: 1, status: 'failed', error: '合并失败' },
     ];
     const ui = await mount('DownloadManager', {
@@ -2272,7 +2272,7 @@ async function mount(file, api, props = {}, storage = null) {
       assert.ok(textOf(rowA()).includes('已合并'), 'completed merge marks the series in the picker');
       assert.equal(textOf(rowB()).includes('已合并'), false, 'failed merge does not mark the series');
       assert.equal(tags().length, 1);
-      assert.ok(String(rowA().props.title || '').includes('剧甲S01E01.mp4'), 'tooltip names the merged output');
+      assert.ok(String(rowA().props.title || '').includes('剧甲S00E01.mp4'), 'tooltip names the merged output');
       ui.nodes().find(n => n.type === 'button' && n.children?.length === 1 && n.children[0] === '全选').props.onClick();
       ui.render();
       assert.equal(tags().length, 2, 'queue repeats the merged badge only for the merged series');

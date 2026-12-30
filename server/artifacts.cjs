@@ -78,7 +78,56 @@ function writePoster(dir, poster) {
     return true;
 }
 
-// Keep 合集版/<剧名>/poster (and the season.nfo thumb) in sync with the first-season poster once season 1 artifacts exist.
+const unescapeXmlValue = value => String(value || '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+
+// Minimal NFO reader so 合集版 season.nfo can be generated from the first season's season.nfo / tvshow.nfo.
+function readNfoFile(file) {
+    try {
+        if (!fs.existsSync(file)) return null;
+        const xml = fs.readFileSync(file, 'utf8');
+        const tag = name => {
+            const match = xml.match(new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${name}>`));
+            return match ? unescapeXmlValue(match[1]).trim() : '';
+        };
+        const tags = name => [...xml.matchAll(new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${name}>`, 'g'))]
+            .map(match => unescapeXmlValue(match[1]).trim()).filter(Boolean);
+        return { xml, tag, tags };
+    } catch { return null; }
+}
+
+function firstSeasonSeriesId(store, name) {
+    try {
+        const seasonOne = store.tasks
+            .filter(task => task.type === 'download' && task.seriesId)
+            .map(task => ({ task, meta: store.metaOf(task) }))
+            .filter(({ meta }) => meta.seriesName === name && meta.season === 1)
+            .sort((a, b) => (Date.parse(b.task.updatedAt) || 0) - (Date.parse(a.task.updatedAt) || 0));
+        return seasonOne.length ? String(seasonOne[0].task.seriesId) : '';
+    } catch { return ''; }
+}
+
+// Fields for 合集版/<剧名>/season.nfo: prefer the first season's season.nfo + tvshow.nfo, fall back to metadata.
+function mergedNfoFields(store, name, fallback = {}) {
+    const dirs = store.artifactDirs(name, 1);
+    const seasonNfo = readNfoFile(path.join(store.root, dirs.season, 'season.nfo'));
+    const showNfo = readNfoFile(path.join(store.root, dirs.show, 'tvshow.nfo'));
+    const plot = seasonNfo?.tag('plot') || showNfo?.tag('plot') || fallback.plot || '';
+    const premiered = seasonNfo?.tag('premiered') || seasonNfo?.tag('releasedate') || showNfo?.tag('premiered') || fallback.premiered || '';
+    const year = seasonNfo?.tag('year') || showNfo?.tag('year') || fallback.year || (premiered ? premiered.slice(0, 4) : '');
+    const thumb = seasonNfo?.tag('thumb') || showNfo?.tag('thumb') || fallback.thumb || '';
+    const status = showNfo?.tag('status') || fallback.status || '完结';
+    const showGenres = showNfo?.tags('genre') || [];
+    const genres = showGenres.length ? showGenres : (fallback.genres || []);
+    const seriesId = showNfo?.tag('uniqueid') || fallback.seriesId || firstSeasonSeriesId(store, name) || '';
+    return { title: name, plot, status, premiered, year, genres, thumb, seriesId };
+}
+
+function mergedNfoText(store, name, fallback = {}) {
+    return buildMergedSeasonNfo(mergedNfoFields(store, name, fallback));
+}
+
+// Keep 合集版/<剧名>/poster (and season.nfo) in sync with the first season's season.nfo / tvshow.nfo.
 function syncMergedPoster(store, seriesName) {
     try {
         const name = store.artifactDirs(seriesName, 1).seriesName;
@@ -96,16 +145,17 @@ function syncMergedPoster(store, seriesName) {
                 writeFileAtomic(target, bytes);
             }
         }
-        const firstNfoPath = path.join(seasonDir, 'season.nfo');
-        if (fs.existsSync(firstNfoPath)) {
-            const match = fs.readFileSync(firstNfoPath, 'utf8').match(/<thumb>([\s\S]*?)<\/thumb>/);
-            const firstThumb = match ? match[1] : '';
-            if (firstThumb) {
-                const current = fs.readFileSync(mergedNfoPath, 'utf8');
-                const updated = current.replace(/<thumb>[\s\S]*?<\/thumb>/, `<thumb>${firstThumb}</thumb>`);
-                if (updated !== current) writeFileAtomic(mergedNfoPath, updated);
-            }
-        }
+        const existing = readNfoFile(mergedNfoPath);
+        const nfo = mergedNfoText(store, name, {
+            plot: existing?.tag('plot') || '',
+            status: existing?.tag('status') || '完结',
+            premiered: existing?.tag('premiered') || '',
+            year: existing?.tag('year') || '',
+            genres: existing?.tags('genre') || [],
+            thumb: existing?.tag('thumb') || '',
+            seriesId: existing?.tag('uniqueid') || '',
+        });
+        if (existing?.xml !== nfo) writeFileAtomic(mergedNfoPath, nfo);
     } catch {}
 }
 
@@ -280,29 +330,36 @@ function createArtifactsService({ fetchMetadata = defaultFetchMetadata, download
         return promise;
     }
 
-    // ── merged outputs (合集版/<剧名>/): poster + season.nfo using the first season's poster ──
+    // ── merged outputs (合集版/<剧名>/): poster + season.nfo based on the first season's season.nfo ──
     async function generateMerged({ store, seriesId, seriesName, cover = '' }) {
         const name = store.artifactDirs(seriesName || '未命名短剧', 1).seriesName;
         const mergedDir = store.ensureDirectory(path.join('合集版', name));
+        const dirs = store.artifactDirs(name, 1);
+        const hasLocalNfo = !!(readNfoFile(path.join(store.root, dirs.season, 'season.nfo')) || readNfoFile(path.join(store.root, dirs.show, 'tvshow.nfo')));
         let fetched = null;
         try {
-            if (/^\d{1,30}$/.test(String(seriesId || ''))) fetched = await fetchMetadata(String(seriesId));
+            if (!hasLocalNfo && /^\d{1,30}$/.test(String(seriesId || ''))) fetched = await fetchMetadata(String(seriesId));
         } catch (error) {
             console.warn(`[nfo] 读取元数据失败（${seriesId || seriesName}）：${error?.message || error}`);
         }
         const first = firstSeasonArtifacts(store, name);
+        const premiered = formatChineseDate(fetched?.publishedAt);
+        const fallback = {
+            plot: String(fetched?.description || '').trim(),
+            status: statusLabel(fetched?.completionStatus, fetched?.episodeLabel || ''),
+            premiered,
+            year: premiered ? premiered.slice(0, 4) : '',
+            genres: Array.isArray(fetched?.tags) ? fetched.tags : [],
+            thumb: normalizeCoverUrl(fetched?.cover || cover || ''),
+            seriesId: String(seriesId || ''),
+        };
+        const nfo = mergedNfoText(store, name, fallback);
         // The merged folder mirrors the first season: its cover URL first, then metadata cover.
-        const coverUrl = normalizeCoverUrl(first.cover || fetched?.cover || cover || '');
-        const plot = String(fetched?.description || '').trim();
-        const tags = Array.isArray(fetched?.tags) ? fetched.tags : [];
-        const publishedAt = fetched?.publishedAt || null;
-        const premiered = formatChineseDate(publishedAt);
-        const year = premiered ? premiered.slice(0, 4) : '';
-        const status = statusLabel(fetched?.completionStatus, fetched?.episodeLabel || '');
-        const nfo = buildMergedSeasonNfo({
-            title: name, plot, status, premiered, year, genres: tags, thumb: coverUrl, seriesId: String(seriesId || ''),
-        });
-        writeFileAtomic(path.join(mergedDir, 'season.nfo'), nfo);
+        const coverUrl = normalizeCoverUrl(first.cover || fallback.thumb || '');
+        const nfoPath = path.join(mergedDir, 'season.nfo');
+        let currentNfo = '';
+        try { currentNfo = fs.readFileSync(nfoPath, 'utf8'); } catch {}
+        if (currentNfo !== nfo) writeFileAtomic(nfoPath, nfo);
         let wrotePoster = false;
         if (first.posterFile) {
             try {
@@ -333,6 +390,7 @@ function createArtifactsService({ fetchMetadata = defaultFetchMetadata, download
         if (mergedScheduled.has(key)) return mergedScheduled.get(key);
         if (hasCompleteMerged(store, name)) {
             mergedDone.add(key);
+            syncMergedPoster(store, name);
             return Promise.resolve(null);
         }
         let resolveJob;

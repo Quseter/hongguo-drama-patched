@@ -500,7 +500,7 @@ test('merge: multi-series batch queues in order and runs one merge at a time', a
 });
 
 test('naming: confirmed metadata drives localized episode and merge paths without ids', async t => {
-    const { store, queue } = setup(t);
+    const { store, queue, dataRoot, downloadRoot } = setup(t);
     await queue.enqueue({
         seriesId: '123', seriesTitle: '原始 标题 第二季', seriesName: '我的剧名', season: 2, episodeOffset: 10,
         episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }], quality: 'auto',
@@ -522,11 +522,26 @@ test('naming: confirmed metadata drives localized episode and merge paths withou
     assert.equal(view.hongguoInfo.episode_code, 'S02E11');
 
     const merged = await queue.startMerge('123', '', {});
-    assert.equal(merged.outputName, '我的剧名S01E02.mp4');
-    assert.equal(merged.output, path.join('合集版', '我的剧名', '我的剧名S01E02.mp4'));
+    assert.equal(merged.outputName, '我的剧名S00E02.mp4');
+    assert.equal(merged.output, path.join('合集版', '我的剧名', '我的剧名S00E02.mp4'));
     queue.drain();
     await waitFor(() => queue.mergeTasks().some(task => task.id === merged.id && task.status === 'completed'));
     assert.equal(fs.existsSync(store.filePath(store.get(merged.id))), true);
+
+    // Merged outputs from older versions named S01Exx are migrated to S00Exx on startup.
+    const oldRel = path.join('合集版', '我的剧名', '我的剧名S01E02.mp4');
+    const oldFile = path.join(store.root, oldRel);
+    fs.renameSync(store.filePath(store.get(merged.id)), oldFile);
+    store.write({ ...store.get(merged.id), output: oldRel, outputName: '我的剧名S01E02.mp4' });
+    store.close();
+    const reopened = new Storage(dataRoot, downloadRoot);
+    try {
+        const row = reopened.get(merged.id);
+        assert.equal(row.output, path.join('合集版', '我的剧名', '我的剧名S00E02.mp4'));
+        assert.equal(row.outputName, '我的剧名S00E02.mp4');
+        assert.equal(fs.existsSync(path.join(reopened.root, row.output)), true);
+        assert.equal(fs.existsSync(oldFile), false);
+    } finally { reopened.close(); }
 });
 
 test('naming: title season recognition defaults to season 1 and pads episodes by max episode number', async t => {

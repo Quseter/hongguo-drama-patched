@@ -109,6 +109,6 @@ export function buildEpisodePaths({ seriesName, season = 1, episodeOffset = 0, i
 export function buildMergePath({ seriesName, season = 1 }) {
   const name = safeSeriesName(seriesName);
   const seasonText = pad(Number(season) || 1, 2);
-  const fileName = `${name}S01E${seasonText}.mp4`;
+  const fileName = `${name}S00E${seasonText}.mp4`;
   return { directory: `合集版/${name}`, fileName, relative: `合集版/${name}/${fileName}` };
 }

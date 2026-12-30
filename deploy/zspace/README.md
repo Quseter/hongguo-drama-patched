@@ -1,10 +1,10 @@
-# 极空间（ZOS / x86 NAS）部署说明 —— 红果短剧统一版 hongguo-full 0.1.24
+# 极空间（ZOS / x86 NAS）部署说明 —— 红果短剧统一版 hongguo-full 0.1.25
 
 ## 目录约定
 
 | 用途 | NAS 路径（文件管理里看到的位置） | 说明 |
 | --- | --- | --- |
-| 镜像包 | `/nvme17/my/data/docker compose/hongguo-full-0.1.24-linux-amd64.tar.gz` | 与已有的 moviepilot、hongguo-web 镜像包放一起 |
+| 镜像包 | `/nvme17/my/data/docker compose/hongguo-full-0.1.25-linux-amd64.tar.gz` | 与已有的 moviepilot、hongguo-web 镜像包放一起 |
 | 项目文件 | `/nvme17/my/data/appData/hongguo-full/docker-compose.yml` | 极空间「Docker → 项目」以项目名建目录 |
 | 数据 | 项目目录下 `./data`（`/nvme17/my/data/appData/hongguo-full/data`） | tasks.db、settings.json、playback.json、account.key、播放缓存 |
 | 日志 | 项目目录下 `./data/logs/app.log`（`/nvme17/my/data/appData/hongguo-full/data/logs`） | 0.1.1 起持续落盘，单文件 5 MB，保留 `app.log.1`~`app.log.4` |
@@ -13,11 +13,11 @@
 
 ## 部署步骤（极空间客户端 / 网页端）
 
-1. **导入镜像**：Docker → 镜像 → 导入（本地镜像文件）→ 选 `docker compose/hongguo-full-0.1.24-linux-amd64.tar.gz` → 等待解析完成。
-   导入后镜像列表应出现 `hongguo-full`，标签 `0.1.24`（大小约 250 MB）。
+1. **导入镜像**：Docker → 镜像 → 导入（本地镜像文件）→ 选 `docker compose/hongguo-full-0.1.25-linux-amd64.tar.gz` → 等待解析完成。
+   导入后镜像列表应出现 `hongguo-full`，标签 `0.1.25`（大小约 250 MB）。
 2. **新建项目**：Docker → 项目 → 新建 → 项目名 `hongguo-full` → 把 `deploy/zspace/docker-compose.yml` 的全部内容粘进去 → 部署。
    - 若界面支持「选择目录 / 导入 compose 文件」，直接选 `/nvme17/my/data/appData/hongguo-full`。
-   - 若此前已建过 `hongguo-full` 项目：把 compose 里的 `image:` 改成 `hongguo-full:0.1.24`，删掉 `HONGGUO_TOKEN` 那一行（或按注释重新填），重新部署。
+   - 若此前已建过 `hongguo-full` 项目：把 compose 里的 `image:` 改成 `hongguo-full:0.1.25`，删掉 `HONGGUO_TOKEN` 那一行（或按注释重新填），重新部署。
 3. **访问**：`http://<NAS-IP>:3003/`
    - 本机 NAS IP 为 `192.168.31.207`（可在 系统设置 → 网络 查看）。
    - 0.1.1 起默认不启用访问令牌，打开即可使用。**任何能访问 3003 端口的设备都能操作**，仅建议在可信局域网使用；需要门禁时在 compose 里取消 `HONGGUO_TOKEN` 注释并填 32~256 位随机串（`openssl rand -hex 32`），然后重新部署，访问时用 `?token=<该令牌>` 首次进入。
@@ -43,6 +43,11 @@
 
 其余安全项保持一致：`read_only` 根文件系统、`/tmp` tmpfs、`cap_drop: [ALL]`、`no-new-privileges`、`init`、`stop_grace_period: 45s`。
 
+## 0.1.25 调整（合集版改用 S00Exx，合集版 NFO 参照分集版 season.nfo 生成）
+
+- 合集版输出文件命名由 `合集版/<剧名>/<剧名>S01E<季号>.mp4` 改为 `合集版/<剧名>/<剧名>S00E<季号>.mp4`（如 `从欺骗神明开始S00E05.mp4`）；确认下载弹窗里的合并路径预览同步更新。升级启动时会自动把已有的 `S01Exx.mp4` 改名为 `S00Exx.mp4`，并同步更新合并任务记录里的输出路径 / 文件名（不重新合并）。
+- `合集版/<剧名>/season.nfo` 改为**参照第一季的分集版 NFO** 生成：剧情（plot）、首播日期（premiered）、年份（year）、缩略图（thumb）优先取自 `分集版/<剧名>/<剧名> 第01季/season.nfo`，状态（status）、类型（genre×N）、`uniqueid` 取自 `分集版/<剧名>/tvshow.nfo`，`title` 仍为剧名；两份 NFO 都不存在时才回退在线元数据。第一季 NFO 之后生成或更新时，合集版 `season.nfo` 与海报也会跟着同步刷新。
+- 新增回归测试（S00E 命名与旧 S01E 文件迁移、合集版 NFO 从 season.nfo/tvshow.nfo 生成且不重新请求元数据、完整合集目录刷新 nfo）；`npm test` 46 项通过。
 ## 0.1.24 修复（已下载分集搜索框图标与文字重叠）
 
 - 原因：全局 `.input-field` 的 `padding: 9px 12px` 在打包后的 CSS 中排在组件样式之后，覆盖了搜索框的左右内边距，文字从 12px 开始，和左侧放大镜图标叠在一起。
@@ -167,7 +172,7 @@
 - **下载确认页**：点击下载（浏览页、搜索页、沉浸页、播放器的下载/下载后续/下载缺失）先弹出确认页，可编辑「剧集名称（不带季号）」「剧集季号」「剧集偏移量」；默认从识别到的标题解析季号（支持 `第N季`/中文数字/`Season N`），无季号默认第 1 季，偏移量默认 0；实时预览保存路径。
 - **保存路径不再含任何任务/剧集 ID**：
   - 分集：`分集版/<剧名>/<剧名> 第NN季/<剧名>SNNENN.mp4`，E 序号按「最大集号」位数前补 0（至少 2 位）；
-  - 合并：`合集版/<剧名>/<剧名>S01ENN.mp4`（ENN = 该合并任务的季号）。
+  - 合并：`合集版/<剧名>/<剧名>S00ENN.mp4`（ENN = 该合并任务的季号）。
   - 旧 0.1.x 布局（`<剧名>_<剧集id>/第001集_<任务id>.mp4`、`合并_<id>.mp4`）会在首次启动自动迁移到新路径，无需重新下载。
 - 合并输出为固定命名，重新合并会先成功生成新文件再替换旧合并文件，失败自动恢复旧文件。
 - **在线播放修复**：`video.currentSrc`（绝对 URL）与相对 `src` 比较永远不相等，导致 `loadedmetadata` 提前返回、播放事件把视频立刻暂停（画面停在首帧、点播放无反应）；改为 URL 归一化比较后恢复正常。

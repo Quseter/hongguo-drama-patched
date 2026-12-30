@@ -286,7 +286,7 @@ class Storage {
 
   // ── localized download naming (no ids in folder/file names) ────────────────
   // 分集版/<剧名>/<剧名> 第NN季/<剧名>SNNENN.mp4
-  // 合集版/<剧名>/<剧名>S01ENN.mp4   (ENN = merged season number)
+  // 合集版/<剧名>/<剧名>S00ENN.mp4   (ENN = merged season number)
   metaOf(task) {
     const rawTitle = String(task?.seriesTitle || '未命名短剧');
     const explicitName = typeof task?.seriesName === 'string' && task.seriesName.trim() ? task.seriesName.trim() : '';
@@ -336,7 +336,7 @@ class Storage {
     const meta = this.metaOf(task);
     const dirs = this.artifactDirs(meta.seriesName, meta.season);
     if (task.type === 'merge') {
-      return path.join('合集版', dirs.seriesName, `${dirs.seriesName}S01E${dirs.seasonText}.mp4`);
+      return path.join('合集版', dirs.seriesName, `${dirs.seriesName}S00E${dirs.seasonText}.mp4`);
     }
     const width = this.episodeWidthOf(task);
     const episode = String(this.episodeNumberOf(task)).padStart(width, '0');
@@ -464,6 +464,7 @@ class Storage {
         if (task.output !== relOutput && (task.status === 'completed' || task.status === 'queued' || task.status === 'failed' || task.status === 'cancelled' || task.status === 'interrupted')) {
           if (task.status === 'completed' ? fs.existsSync(newFile) || !fs.existsSync(oldFile) : true) {
             task.output = relOutput;
+            task.outputName = path.basename(relOutput);
             changed.add(task);
           }
         }

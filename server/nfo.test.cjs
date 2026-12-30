@@ -295,3 +295,59 @@ test('nfo: queue schedules artifacts on enqueue and startup backfill scans exist
     assert.equal(scheduled[0].season, 2);
     assert.equal(scheduled[0].seriesName, '测试剧');
 });
+
+test('nfo: merged season.nfo is generated from the first season season.nfo and tvshow.nfo without refetching', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-full-nfo-merge-local-'));
+    const store = new Storage(path.join(root, 'data'), path.join(root, 'downloads'));
+    t.after(() => { store.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 }); });
+    const dirs = store.artifactDirs('参照剧', 1);
+    const showDir = store.ensureDirectory(dirs.show);
+    const seasonDir = store.ensureDirectory(dirs.season);
+    fs.writeFileSync(path.join(seasonDir, 'season.nfo'), [
+        '<?xml version="1.0" encoding="utf-8"?>', '<season>',
+        '<plot>来自第一季 season.nfo</plot>', '<title>第01季</title>',
+        '<premiered>2026-01-02</premiered>', '<releasedate>2026-01-02</releasedate>',
+        '<year>2026</year>', '<seasonnumber>1</seasonnumber>',
+        '<thumb>https://img.example/season.jpg</thumb>', '</season>', '',
+    ].join('\n'));
+    fs.writeFileSync(path.join(showDir, 'tvshow.nfo'), [
+        '<?xml version="1.0" encoding="utf-8"?>', '<tvshow>',
+        '<title>参照剧</title>', '<plot></plot>', '<status>连载中</status>',
+        '<premiered></premiered>', '<year></year>',
+        '<genre>悬疑</genre>', '<genre>奇幻</genre>',
+        '<thumb>https://img.example/show.jpg</thumb>',
+        '<uniqueid type="hongguo">777</uniqueid>', '<season>-1</season>', '<episode>-1</episode>', '</tvshow>', '',
+    ].join('\n'));
+    fs.writeFileSync(path.join(seasonDir, 'poster.jpg'), JPEG2);
+
+    let fetched = 0;
+    const service = createArtifactsService({
+        fetchMetadata: async () => { fetched += 1; throw new Error('must use season.nfo'); },
+        downloadPoster: async () => null,
+    });
+    service.scheduleMerged({ store, seriesId: '999', seriesName: '参照剧' });
+    await service.whenIdle();
+
+    const mergedDir = path.join(store.root, '合集版', '参照剧');
+    assert.equal(fetched, 0, 'merged nfo does not fetch metadata when first-season nfo files exist');
+    const nfo = fs.readFileSync(path.join(mergedDir, 'season.nfo'), 'utf8');
+    assert.ok(nfo.includes('<title>参照剧</title>'));
+    assert.ok(nfo.includes('<plot>来自第一季 season.nfo</plot>'));
+    assert.ok(nfo.includes('<status>连载中</status>'));
+    assert.ok(nfo.includes('<premiered>2026-01-02</premiered>'));
+    assert.ok(nfo.includes('<year>2026</year>'));
+    assert.ok(nfo.includes('<genre>悬疑</genre>\n<genre>奇幻</genre>'));
+    assert.ok(nfo.includes('<thumb>https://img.example/season.jpg</thumb>'));
+    assert.ok(nfo.includes('<uniqueid type="hongguo">777</uniqueid>'));
+    assert.deepEqual(fs.readFileSync(path.join(mergedDir, 'poster.jpg')), JPEG2);
+
+    // An existing merged folder (complete) refreshes its season.nfo from the first season on scheduling.
+    const secondService = createArtifactsService({
+        fetchMetadata: async () => { throw new Error('must not fetch'); },
+        downloadPoster: async () => null,
+    });
+    fs.writeFileSync(path.join(seasonDir, 'season.nfo'), fs.readFileSync(path.join(seasonDir, 'season.nfo'), 'utf8').replace('来自第一季 season.nfo', '更新后的第一季简介'));
+    secondService.scheduleMerged({ store, seriesId: '999', seriesName: '参照剧' });
+    await secondService.whenIdle();
+    assert.ok(fs.readFileSync(path.join(mergedDir, 'season.nfo'), 'utf8').includes('<plot>更新后的第一季简介</plot>'), 'complete merged folders sync season.nfo from season.nfo');
+});
