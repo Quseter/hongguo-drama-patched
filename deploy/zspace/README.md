@@ -1,10 +1,10 @@
-# 极空间（ZOS / x86 NAS）部署说明 —— 红果短剧统一版 hongguo-full 0.1.27
+# 极空间（ZOS / x86 NAS）部署说明 —— 红果短剧统一版 hongguo-full 0.1.28
 
 ## 目录约定
 
 | 用途 | NAS 路径（文件管理里看到的位置） | 说明 |
 | --- | --- | --- |
-| 镜像包 | `/nvme17/my/data/docker compose/hongguo-full-0.1.27-linux-amd64.tar.gz` | 与已有的 moviepilot、hongguo-web 镜像包放一起 |
+| 镜像包 | `/nvme17/my/data/docker compose/hongguo-full-0.1.28-linux-amd64.tar.gz` | 与已有的 moviepilot、hongguo-web 镜像包放一起 |
 | 项目文件 | `/nvme17/my/data/appData/hongguo-full/docker-compose.yml` | 极空间「Docker → 项目」以项目名建目录 |
 | 数据 | 项目目录下 `./data`（`/nvme17/my/data/appData/hongguo-full/data`） | tasks.db、settings.json、playback.json、account.key、播放缓存 |
 | 日志 | 项目目录下 `./data/logs/app.log`（`/nvme17/my/data/appData/hongguo-full/data/logs`） | 0.1.1 起持续落盘，单文件 5 MB，保留 `app.log.1`~`app.log.4` |
@@ -13,11 +13,11 @@
 
 ## 部署步骤（极空间客户端 / 网页端）
 
-1. **导入镜像**：Docker → 镜像 → 导入（本地镜像文件）→ 选 `docker compose/hongguo-full-0.1.27-linux-amd64.tar.gz` → 等待解析完成。
-   导入后镜像列表应出现 `hongguo-full`，标签 `0.1.27`（大小约 250 MB）。
+1. **导入镜像**：Docker → 镜像 → 导入（本地镜像文件）→ 选 `docker compose/hongguo-full-0.1.28-linux-amd64.tar.gz` → 等待解析完成。
+   导入后镜像列表应出现 `hongguo-full`，标签 `0.1.28`（大小约 250 MB）。
 2. **新建项目**：Docker → 项目 → 新建 → 项目名 `hongguo-full` → 把 `deploy/zspace/docker-compose.yml` 的全部内容粘进去 → 部署。
    - 若界面支持「选择目录 / 导入 compose 文件」，直接选 `/nvme17/my/data/appData/hongguo-full`。
-   - 若此前已建过 `hongguo-full` 项目：把 compose 里的 `image:` 改成 `hongguo-full:0.1.27`，删掉 `HONGGUO_TOKEN` 那一行（或按注释重新填），重新部署。
+   - 若此前已建过 `hongguo-full` 项目：把 compose 里的 `image:` 改成 `hongguo-full:0.1.28`，删掉 `HONGGUO_TOKEN` 那一行（或按注释重新填），重新部署。
 3. **访问**：`http://<NAS-IP>:3003/`
    - 本机 NAS IP 为 `192.168.31.207`（可在 系统设置 → 网络 查看）。
    - 0.1.1 起默认不启用访问令牌，打开即可使用。**任何能访问 3003 端口的设备都能操作**，仅建议在可信局域网使用；需要门禁时在 compose 里取消 `HONGGUO_TOKEN` 注释并填 32~256 位随机串（`openssl rand -hex 32`），然后重新部署，访问时用 `?token=<该令牌>` 首次进入。
@@ -42,6 +42,18 @@
 | YAML 写法 | 锚点 + 行内列表 | 全部展开、块列表，避免网页粘贴被改写 |
 
 其余安全项保持一致：`read_only` 根文件系统、`/tmp` tmpfs、`cap_drop: [ALL]`、`no-new-privileges`、`init`、`stop_grace_period: 45s`。
+
+## 0.1.28 修复（上游取源抖动时提示笼统、重试窗口过短导致整批分集失败）
+
+- 现象：下载《绿龙冠冕第五季》第 158 集起报「官网公开片源不提供本集，当前 App 取源也未返回完整地址…将在 5 分钟后自动重试（5/6）」，重试 6 轮（约 18 分钟）后整批停在「失败」。
+- 原因：上游 App 播放接口短时连续返回空响应 / 匿名播放设备注册被拒（HTTP 400），官网公开页对这些集又不提供片源；旧版提示把 App 的真实失败原因隐藏成固定文案，自动重试窗口也只有约 18 分钟，上游抖动超过窗口后任务就耗尽重试不再继续。
+- 修复：
+  - 取源失败提示保留 App 多节点竞速 / App / 旧接口的真实失败原因（空响应、匿名播放设备注册失败 HTTP 400 等），「官网公开片源不提供本集」单独列出，不再互相掩盖。
+  - 临时取源 / 注册拒绝的重试延长到 15 轮：15 秒、30 秒、60 秒、120 秒、300 秒后每 10 分钟一次（约 1 小时 45 分钟）。
+  - 匿名播放设备注册 HTTP 400 纳入可重试分类（此前会直接判为永久失败）。
+  - 下载失败时把来源失败码写入 `data/logs/app.log`（`[queue] 下载失败 …`），便于后续排查。
+  - 启动时自动恢复一次因上游取源抖动耗尽重试的失败任务（每条任务最多恢复一次；清晰度不满足、安全校验等永久错误不恢复），升级后无需手动重下失败分集。
+- 新增回归测试（提示文案、HTTP 400 重试、耗尽后重启自动恢复一次且永久错误不恢复）；`npm test` 54 项通过。
 
 ## 0.1.27 重构（三阶段：队列 / 已下载书库 / 合并归档）
 

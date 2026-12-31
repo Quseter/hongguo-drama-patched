@@ -33,7 +33,9 @@ const STATUS_MAP = {
 // Bounded automatic retry windows for temporary source/transport failures (matches the desktop queue).
 const SOURCE_RETRY_DELAYS = [3, 8, 15].map(minutes => minutes * 60000);
 const TRANSFER_RETRY_DELAYS = [10, 30, 60].map(seconds => seconds * 1000);
-const REJECTION_RETRY_DELAYS = [15, 30, 60, 120, 300, 600].map(seconds => seconds * 1000);
+// Upstream App playback outages (empty responses / device registration rejected) can last tens of
+// minutes; keep retrying for up to ~1h45m instead of giving up after ~18 minutes.
+const REJECTION_RETRY_DELAYS = [15, 30, 60, 120, 300, 600, 600, 600, 600, 600, 600, 600, 600, 600, 600].map(seconds => seconds * 1000);
 
 function isTransientRegistrationFailure(error) {
   const app = error?.code === 'DEVICE_REGISTRATION_FAILED' ? error
@@ -46,7 +48,7 @@ function isDownloadSourceRejection(error) {
   if (error?.code === 'DEVICE_REGISTRATION_FAILED') return !isTransientRegistrationFailure(error);
   return error?.code === 'SOURCE_UNAVAILABLE' && Array.isArray(error.sources)
     && error.sources.some(item => (item.source === 'app' || item.source === 'app_race')
-      && /^(?:DEVICE_REGISTRATION_FAILED|HTTP_(?:403|429))$/.test(item.code));
+      && /^(?:DEVICE_REGISTRATION_FAILED|HTTP_(?:400|403|429))$/.test(item.code));
 }
 
 function sourceFailureHasEmpty(error) {
@@ -70,7 +72,7 @@ function isDeferrableSourceError(task, error) {
   if (code === 'SOURCE_UNAVAILABLE') {
     const sources = Array.isArray(error.sources) ? error.sources : [];
     return !sources.some(item => item.code === 'SECURITY_BLOCKED')
-      && (sourceFailureIsTransient(error) || sourceFailureHasEmpty(error));
+      && (isDownloadSourceRejection(error) || sourceFailureIsTransient(error) || sourceFailureHasEmpty(error));
   }
   if (error?.mediaStatus === 408 || error?.mediaStatus >= 500 && error?.mediaStatus <= 599) return true;
   if (['ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'ERR_BAD_RESPONSE', 'ERR_STREAM_PREMATURE_CLOSE', 'EAI_AGAIN',
@@ -160,6 +162,13 @@ class Queue {
   start() {
     if (this.started) return;
     this.started = true;
+    try {
+      const revived = this.store.reviveExhaustedSourceRetries();
+      if (revived.length) {
+        console.log(`[queue] 已自动恢复 ${revived.length} 条因上游取源抖动而耗尽重试的下载任务`);
+        this.emit('download-queue-changed', {});
+      }
+    } catch {}
     if (this.autoStart) setImmediate(() => this.drain());
     // Reconcile the 已下载 library with the folder tree in the background (never blocks startup).
     if (this.library) setImmediate(() => { this.rescanLibrary({ silent: true }).catch(() => {}); });
@@ -333,6 +342,14 @@ class Queue {
             let retry = null;
             if (!controller.signal.aborted && error?.code !== 'ERR_CANCELED' && error?.code !== 'ABORT_ERR') {
               try { retry = this.planRetry(task, error); } catch { retry = null; }
+            }
+            if (task.type === 'download') {
+              try {
+                const detail = Array.isArray(error?.sources)
+                  ? error.sources.map(item => `${item.source}=${item.code}`).join(' ') : '';
+                const label = task.seriesTitle ? `《${safeTitle(task.seriesTitle)}》` : '';
+                console.warn(`[queue] 下载失败 ${label}第 ${task.episodeIndex || '?'} 集 (vid=${task.vid || ''})：${detail || safeError(error).slice(0, 120)}${retry ? `；${retry.sourceRetries}/${retry.sourceRetryLimit} 稍后自动重试` : ''}`);
+              } catch {}
             }
             const changes = retry
               ? { status: 'failed', error: retry.error, retryAt: retry.retryAt, sourceRetries: retry.sourceRetries, sourceRetryLimit: retry.sourceRetryLimit }

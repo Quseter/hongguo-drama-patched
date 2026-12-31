@@ -21,6 +21,21 @@ const LEASE_MS = 60 * 1000;
 const CORRUPT = '任务记录损坏，已停止启动以保护记录';
 
 function fail(message, status = 400, code) { const error = Object.assign(new Error(message), { status }); if (code) error.code = code; return error; }
+
+const EXHAUSTED_SOURCE_HINT = /(?:本集取源失败|官网公开片源不提供本集|播放接口返回空响应|匿名播放设备注册失败|请求失败（HTTP (?:404|408|5\d\d)）|网络|超时)/;
+const EXHAUSTED_SOURCE_PERMANENT = /(?:不满足|未降级|暂未提供兼容|未选择允许降级|安全校验|仅提供预览|未返回本集片源模型|未返回目录|无法解析|存储|上限|取消|不支持|不可用|权限|目录已改变)/;
+// A download that burned its whole automatic-retry budget on a transient source outage (empty App
+// response, registration rejected, public page refusing the episode) can be revived once after an
+// upgrade/restart so the user does not have to re-submit dozens of episodes by hand.
+function isExhaustedSourceFailure(task) {
+  if (!task || task.type !== 'download' || task.status !== 'failed' || task.archived === true) return false;
+  if (Number(task.retryAt) > 0 || task.sourceAutoRevived === true) return false;
+  const retries = Number(task.sourceRetries) || 0;
+  const limit = Number(task.sourceRetryLimit) || 0;
+  if (!(limit > 0 && retries >= limit)) return false;
+  const message = String(task.error || '');
+  return EXHAUSTED_SOURCE_HINT.test(message) && !EXHAUSTED_SOURCE_PERMANENT.test(message);
+}
 function safeError(error) {
   if (error?.code === 'ENOSPC') return '存储空间不足';
   if (['EACCES', 'EPERM', 'EROFS'].includes(error?.code)) return '存储目录不可写，请检查挂载权限';
@@ -662,6 +677,21 @@ class Storage {
     });
   }
   // Automatic retry bookkeeping: failed download rows carrying retryAt wait until that timestamp.
+  reviveExhaustedSourceRetries() {
+    return this.tx(() => {
+      const rows = this.db.prepare("SELECT data FROM tasks WHERE type = 'download' AND status = 'failed'").all()
+        .map(row => JSON.parse(row.data)).filter(isExhaustedSourceFailure);
+      if (!rows.length) return [];
+      const stamp = new Date().toISOString();
+      for (const task of rows) {
+        Object.assign(task, { status: 'queued', progress: 0, receivedBytes: 0, totalBytes: 0, sourceRetries: 0, sourceAutoRevived: true, updatedAt: stamp });
+        delete task.retryAt; delete task.error; delete task.sourceRetryLimit;
+        this.write(task);
+      }
+      this.save();
+      return rows;
+    });
+  }
   promoteDueRetries(now = Date.now()) {
     return this.tx(() => {
       const rows = this.db.prepare("SELECT data FROM tasks WHERE type = 'download' AND status = 'failed'").all().map(row => JSON.parse(row.data))

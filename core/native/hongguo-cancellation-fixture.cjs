@@ -37,7 +37,7 @@ function loadNative({ axios = {}, appFetch, timers, sourceOrder = ['app', 'web',
         if (!modules.has(file)) {
             const module = { exports: {} };
             modules.set(file, module);
-            const extra = path.basename(file) === 'hongguo.js' ? '\nmodule.exports.cachedRequest = cachedRequest;' : '';
+            const extra = path.basename(file) === 'hongguo.js' ? '\nmodule.exports.cachedRequest = cachedRequest;\nmodule.exports.unavailableSources = unavailableSources;' : '';
             new Function('require', 'module', 'exports', 'console', fs.readFileSync(file, 'utf8') + extra)(
                 local, module, module.exports, { warn() {} });
         }

@@ -1045,11 +1045,21 @@ function unavailableSources(sources, quality = 'auto') {
   const names = { web: '网页', app: 'App', app_race: 'App 多节点竞速', sdk: 'SDK', openhongguo: 'openhongguo', api: '旧接口' };
   const publicLimited = sources.some(item => item.code === 'PUBLIC_ACCESS_LIMITED');
   const sdkFailure = sources.find(item => item.sdkFailure);
-  const message = sdkFailure
-    ? `本集取源失败${quality === 'auto' ? '' : `（所选清晰度 ${quality}，未降级）`}：${sdkFailure.message}${publicLimited ? '；官网公开片源也不提供本集' : ''}。请稍后重试或在官方 App 确认可播情况。`
-    : publicLimited
-      ? `官网公开片源不提供本集，当前 App 取源也未返回完整地址。请稍后重试；若该集只对官方 App 开放，请在官方 App 观看。`
-    : `本集取源失败${quality === 'auto' ? '' : `（所选清晰度 ${quality}，未降级）`}：${sources.map(item => `${names[item.source]}：${item.message}`).join('；')}。请重试或在官方 App 确认可播情况。`;
+  const qualityNote = quality === 'auto' ? '' : `（所选清晰度 ${quality}，未降级）`;
+  // The public web page refuses many App-only episodes; that must not hide why the App route failed
+  // (empty response, registration rejected, …), otherwise every upstream hiccup looks identical.
+  const others = sources.filter(item => item.code !== 'PUBLIC_ACCESS_LIMITED');
+  let message;
+  if (sdkFailure) {
+    message = `本集取源失败${qualityNote}：${sdkFailure.message}${publicLimited ? '；官网公开片源也不提供本集' : ''}。请稍后重试或在官方 App 确认可播情况。`;
+  } else if (publicLimited && !others.length) {
+    message = `官网公开片源不提供本集，当前 App 取源也未返回完整地址。请稍后重试；若该集只对官方 App 开放，请在官方 App 观看。`;
+  } else {
+    const details = sources.map(item => item.code === 'PUBLIC_ACCESS_LIMITED'
+      ? `${names[item.source] || item.source}：官网公开片源不提供本集，需在官方 App 观看`
+      : `${names[item.source] || item.source}：${item.message}`);
+    message = `本集取源失败${qualityNote}：${details.join('；')}。请稍后重试或在官方 App 确认可播情况。`;
+  }
   const error = new Error(message);
   error.code = 'SOURCE_UNAVAILABLE';
   error.sources = sources;

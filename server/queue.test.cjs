@@ -907,3 +907,60 @@ test('limit: finished downloads are library entries and never count toward the t
         error => error.status === 409 && /未完成的下载任务已达上限（100 条）/.test(error.message),
     );
 });
+
+test('queue: registration HTTP 400 retries, exhausted source failures revive once after restart, permanent errors stay failed', async t => {
+    const registrationError = () => Object.assign(new Error('本集取源失败：App 多节点竞速：匿名播放设备注册失败（HTTP 400）；App：匿名播放设备注册失败（HTTP 400）；网页：官网公开片源不提供本集，需在官方 App 观看'), {
+        code: 'SOURCE_UNAVAILABLE', sources: [
+            { source: 'app_race', code: 'HTTP_400', registrationFailure: 'HTTP_400', message: '匿名播放设备注册失败（HTTP 400）' },
+            { source: 'app', code: 'HTTP_400', registrationFailure: 'HTTP_400', message: '匿名播放设备注册失败（HTTP 400）' },
+            { source: 'web', code: 'PUBLIC_ACCESS_LIMITED', message: '官网公开片源不提供本集，需在官方 App 观看' },
+        ],
+    });
+    let attempts = 0;
+    const media = fakeMedia({
+        download: async (task, store, signal, update) => {
+            attempts += 1;
+            if (attempts <= 3) throw registrationError();
+            fs.writeFileSync(store.output(task), Buffer.from(`fake:${task.vid}`));
+            update(100);
+        },
+    });
+    const first = setup(t, { media, settings: { max_concurrent: 1 }, retryDelays: { rejection: [40, 60] } });
+    await first.queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }], quality: 'auto' });
+    first.queue.drain();
+    const taskOf = vid => first.queue.listTasks().find(task => task.hongguoInfo?.vid === vid);
+    await waitFor(() => taskOf('1001')?.retryAt);
+    assert.equal(taskOf('1001').sourceRetries, 1);
+    assert.match(taskOf('1001').error, /自动重试（1\/2）/);
+    await tick(60);
+    first.queue.drain();
+    await waitFor(() => taskOf('1001')?.retryAt && taskOf('1001').sourceRetries === 2);
+    await tick(90);
+    first.queue.drain();
+    await waitFor(() => taskOf('1001')?.status === 'failed' && !taskOf('1001')?.retryAt);
+    const failedId = taskOf('1001').id;
+    assert.equal(first.store.get(failedId).sourceRetries, 2);
+
+    // A permanent quality refusal is never revived.
+    await first.queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1002', vid_index: 2 }], quality: '1080p' });
+    const permanentId = first.queue.listTasks().find(task => task.hongguoInfo?.vid === '1002').id;
+    first.store.update(first.store.get(permanentId), { status: 'failed', error: '本集取源失败（所选清晰度 1080p，未降级）：App：本集暂无满足 1080p 的片源', sourceRetries: 2, sourceRetryLimit: 2 });
+    assert.equal(first.store.reviveExhaustedSourceRetries().length, 1, 'only the transient source failure is revived');
+
+    // Restart: a new queue instance revives the exhausted task once and finishes it.
+    const restarted = new Queue({
+        store: first.store, library: first.library, media, settings: settingsWith({ max_concurrent: 1 }), autoStart: false, pollMs: 0,
+        retryDelays: { rejection: [40, 60] }, broadcast: () => {}, fileUrl: id => `http://files.test/${id}`,
+    });
+    t.after(() => restarted.close());
+    restarted.start();
+    assert.equal(restarted.listTasks().find(task => task.id === failedId).status, 'pending');
+    assert.equal(first.store.get(failedId).status, 'queued');
+    const revivedTask = first.store.get(failedId);
+    assert.equal(revivedTask.sourceAutoRevived, true);
+    assert.equal(revivedTask.sourceRetries, 0);
+    restarted.drain();
+    await waitFor(() => first.library.get(failedId) !== null);
+    assert.equal(first.store.get(permanentId).status, 'failed', 'permanent failure stays failed after restart');
+    assert.equal(first.store.reviveExhaustedSourceRetries().length, 0, 'a task is revived at most once');
+});
