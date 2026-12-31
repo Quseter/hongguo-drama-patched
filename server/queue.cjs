@@ -10,10 +10,16 @@ const { normalizeDownloadMeta, safeSeriesName } = require('../core/native/title-
 const { downloadTaskView } = require('../core/native/download-task-view');
 
 const MAX_EPISODES = 1000;
+// MAX_TASKS caps the unfinished queue; completed downloads are the library and only count toward MAX_RECORDS.
 const MAX_TASKS = 10000;
-// Archived records stay for 已下载分集 / 合并, so only the absolute row count is capped separately.
-const MAX_RECORDS = 50000;
+const MAX_RECORDS = 60000;
 const LEASE_MS = 60 * 1000;
+// Episode "titles" from 红果 are whole plot summaries (hundreds of characters). They are truncated in
+// the task view so a 10k-episode library does not ship tens of MB of prose with every refresh.
+const shortText = (value, max = 60) => {
+  const text = String(value || '').replace(/\s+/g, ' ').trim();
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+};
 
 const STATUS_MAP = {
   queued: 'pending',
@@ -426,11 +432,12 @@ class Queue {
     const seasonText = String(meta.season).padStart(2, '0');
     const episodeCode = `S${seasonText}E${String(episodeNumber).padStart(width, '0')}`;
     const status = mapStatus(task.status);
+    const episodeTitle = shortText(task.episodeTitle);
     const info = {
       vid: task.vid, series_id: String(task.seriesId), series_title: meta.rawSeriesName || task.seriesTitle || '',
       series_name: meta.rawSeriesName || task.seriesTitle || '', season: meta.season, episode_offset: meta.episodeOffset,
       episode_number: episodeNumber, episode_code: episodeCode, vid_index: task.episodeIndex,
-      ep_title: task.episodeTitle || '', content_type: '', cover: task.cover || '',
+      ep_title: episodeTitle, content_type: '', cover: task.cover || '',
     };
     const totalBytes = Math.max(0, Number(task.totalBytes) || 0);
     return {
@@ -439,7 +446,7 @@ class Queue {
       ...(task.status === 'failed' && Number(task.retryAt) > 0 ? {
         retryAt: Number(task.retryAt), sourceRetries: Number(task.sourceRetries) || 0, sourceRetryLimit: Number(task.sourceRetryLimit) || 3,
       } : {}),
-      title: `《${info.series_title || '未命名短剧'}》第${meta.season}季 ${episodeCode}${task.episodeTitle ? ' ' + task.episodeTitle : ''}`,
+      title: `《${info.series_title || '未命名短剧'}》第${meta.season}季 ${episodeCode}${episodeTitle ? ' ' + episodeTitle : ''}`,
       filename: path.basename(this.store.relativeArtifactPath(task)),
       status,
       progress: status === 'completed' ? 100 : Math.max(0, Math.min(100, Math.floor(task.progress || 0))),
@@ -448,7 +455,7 @@ class Queue {
       downloadQuality: task.quality || 'auto', downloadCodec: 'h264',
       startTime: Date.parse(task.createdAt) || 0,
       endTime: ['completed', 'failed', 'cancelled', 'interrupted'].includes(task.status) ? (Date.parse(task.updatedAt) || 0) : 0,
-      videoInfo: { author: info.series_title, title: `《${info.series_title || '未命名短剧'}》第${meta.season}季 ${episodeCode}`, cover: task.cover || '', aweme_id: task.vid },
+      videoInfo: { author: info.series_title, cover: task.cover || '' },
       hongguoInfo: info,
     };
   }
@@ -543,8 +550,9 @@ class Queue {
     try {
       ({ added, tasks, requeued, renamed, reused } = this.store.tx(() => {
         const all = this.store.tasks;
-        const activeCount = all.reduce((count, task) => count + (task.archived === true ? 0 : 1), 0);
-        if (activeCount + chosen.length > MAX_TASKS) throw fail('任务已达上限，请备份后维护任务库', 409);
+        // Only unfinished records form the queue that MAX_TASKS guards; finished downloads are the library.
+        const pendingCount = all.reduce((count, task) => count + (task.archived === true || task.status === 'completed' ? 0 : 1), 0);
+        if (pendingCount + chosen.length > MAX_TASKS) throw fail('未完成的下载任务已达上限，请先清理失败或已停止的任务', 409);
         if (all.length + chosen.length > MAX_RECORDS) throw fail('任务库记录已达上限，请备份后维护任务库', 409);
         const added = [], tasks = [];
         let requeued = 0, renamed = 0, reused = 0;

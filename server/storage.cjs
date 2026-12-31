@@ -10,10 +10,12 @@ const { parseSeriesTitle, safeSeriesName } = require('../core/native/title-meta'
 const ID = /^[a-f0-9-]{36}$/;
 const SERIES = /^\d{1,30}$/;
 const statuses = new Set(['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted']);
-// Visible task records (not archived) are capped at MAX_TASKS; archived completed records stay in the
-// library (已下载分集 / 合并) and only count toward the absolute MAX_RECORDS safety cap.
+// Only unfinished task records (queued / running / failed / stopped, not archived) count toward
+// MAX_TASKS: they are the active queue that the scheduler has to walk. Finished downloads are the
+// library itself (已下载分集 / 合并) and stay available until the user deletes them; they only count
+// toward the absolute MAX_RECORDS safety cap for the whole task database.
 const MAX_TASKS = 10000;
-const MAX_RECORDS = 50000;
+const MAX_RECORDS = 60000;
 const BACKUP_KEEP = 5;
 const LEASE_MS = 60 * 1000;
 const CORRUPT = '任务记录损坏，已停止启动以保护记录';
@@ -80,12 +82,16 @@ class Storage {
   taskCounts() {
     const total = this.db.prepare('SELECT count(*) AS n FROM tasks').get().n;
     let archived = 0;
+    let pending = 0;
     try {
       archived = this.db.prepare("SELECT count(*) AS n FROM tasks WHERE json_extract(data, '$.archived') = 1").get().n;
+      pending = this.db.prepare("SELECT count(*) AS n FROM tasks WHERE status != 'completed' AND COALESCE(json_extract(data, '$.archived'), 0) != 1").get().n;
     } catch {
-      archived = this.db.prepare('SELECT data FROM tasks').all().filter(row => JSON.parse(row.data).archived === true).length;
+      const rows = this.db.prepare('SELECT data FROM tasks').all().map(row => JSON.parse(row.data));
+      archived = rows.filter(task => task.archived === true).length;
+      pending = rows.filter(task => task.archived !== true && task.status !== 'completed').length;
     }
-    return { total, archived, active: total - archived };
+    return { total, archived, active: total - archived, pending };
   }
 
   backupDir() {
@@ -157,7 +163,7 @@ class Storage {
       const backup = Date.now() - this.lastBackupAt(dir) > 24 * 60 * 60 * 1000 ? this.backupTasks() : null;
       const compacted = this.compactTasks();
       const mb = bytes => (bytes / 1048576).toFixed(1);
-      console.log(`[storage] 任务库自动维护：共 ${counts.total} 条（已移除归档 ${counts.archived} 条）`
+      console.log(`[storage] 任务库自动维护：共 ${counts.total} 条（已移除归档 ${counts.archived} 条，未完成任务 ${counts.pending} 条）`
         + (backup ? `，已备份到 ${backup.file}（${mb(backup.bytes)} MB，${backup.count} 条）` : '')
         + `，数据库 ${mb(compacted.before)} MB → ${mb(compacted.after)} MB`);
     } catch (error) {
@@ -545,7 +551,8 @@ class Storage {
   add(tasks) {
     this.tx(() => {
       const counts = this.taskCounts();
-      if (counts.active + tasks.length > MAX_TASKS) throw fail('任务已达上限，请备份后维护任务库', 409);
+      const pendingNew = tasks.reduce((count, task) => count + (task.archived === true || task.status === 'completed' ? 0 : 1), 0);
+      if (counts.pending + pendingNew > MAX_TASKS) throw fail('未完成的下载任务已达上限，请先清理失败或已停止的任务', 409);
       if (counts.total + tasks.length > MAX_RECORDS) throw fail('任务库记录已达上限，请备份后维护任务库', 409);
       for (const task of tasks) this.insert(task);
       this.save();

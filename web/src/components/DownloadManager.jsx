@@ -1047,8 +1047,11 @@ function DownloadManager({ onNavigate, active = true }) {
               if (!r?.success) throw new Error(r?.error || '维护任务库失败');
               await refresh();
               await loadSeriesList();
-              const mb = Number(r.backup?.bytes) ? `（备份 ${(r.backup.bytes / 1048576).toFixed(1)} MB · ${r.backup.count} 条记录）` : '';
-              showToast(`任务库已备份并维护完成${mb}`);
+              const details = [
+                r.after ? `共 ${r.after.total} 条记录，未完成 ${r.after.pending} 条` : '',
+                Number(r.backup?.bytes) ? `备份 ${(r.backup.bytes / 1048576).toFixed(1)} MB` : '',
+              ].filter(Boolean).join(' · ');
+              showToast(details ? `任务库已备份并维护完成（${details}）` : '任务库已备份并维护完成');
             } catch (error) { showToast(error.message || '维护任务库失败', 'error'); }
           }}
           title={t("备份任务库并整理数据库（保留全部下载记录、已下载分集与合并记录）")}

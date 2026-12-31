@@ -20,8 +20,8 @@
 `dist/` 下是一套可直接拷走部署的离线包（`linux/amd64`，约 104 MB）：
 
 ```text
-dist/hongguo-full-0.1.25-linux-amd64.tar.gz          ← docker load 用的镜像包
-dist/hongguo-full-0.1.25-linux-amd64.tar.gz.sha256   ← 校验文件
+dist/hongguo-full-0.1.26-linux-amd64.tar.gz          ← docker load 用的镜像包
+dist/hongguo-full-0.1.26-linux-amd64.tar.gz.sha256   ← 校验文件
 dist/docker-compose.yml                             ← 单文件 Compose：默认值全内联，只认本地镜像，无需源码/Dockerfile/.env
 dist/Caddyfile                                      ← 仅 https profile 需要
 ```
@@ -32,8 +32,8 @@ dist/Caddyfile                                      ← 仅 https profile 需要
 
 ```sh
 cd dist
-sha256sum -c hongguo-full-0.1.25-linux-amd64.tar.gz.sha256   # 确认传输无损
-docker load -i hongguo-full-0.1.25-linux-amd64.tar.gz        # Loaded image: hongguo-full:0.1.25
+sha256sum -c hongguo-full-0.1.26-linux-amd64.tar.gz.sha256   # 确认传输无损
+docker load -i hongguo-full-0.1.26-linux-amd64.tar.gz        # Loaded image: hongguo-full:0.1.26
 docker images hongguo-full
 
 mkdir -p downloads && sudo chown -R 1000:1000 downloads      # 默认下载目录（Linux 上必须可写）
@@ -47,7 +47,7 @@ docker compose ps                                            # 等 hongguo 变�
 
 > **令牌**：默认内联值是占位串 `CHANGE-ME-…`（42 字符，能通过服务端长度校验，仅配合默认的 `127.0.0.1` 监听勉强可用）。改成 `openssl rand -hex 32` 再起；以后要把端口改成 `0.0.0.0:3000:3000` 对外，务必先改令牌。
 >
-> 想用根目录的 `compose.yaml` 也可以：镜像标签相同（`hongguo-full:0.1.25`），`docker compose up -d` 会直接命中刚导入的本地镜像而不重新构建；只是要按下面「快速开始」在根目录准备下载目录与令牌。
+> 想用根目录的 `compose.yaml` 也可以：镜像标签相同（`hongguo-full:0.1.26`），`docker compose up -d` 会直接命中刚导入的本地镜像而不重新构建；只是要按下面「快速开始」在根目录准备下载目录与令牌。
 
 - 归档是标准 `docker save` 布局（`manifest.json` + `repositories` + 6 个 `layer.tar`）：5 层来自 `node:22-bookworm-slim`（`linux/amd64`，digest `sha256:3f85f6ebae3420802287ac84c5d8f12390b5b594d1348c23940151ea59a2e3e6`）+ 1 个应用层（`dist-react`、`server/`、`core/native/`、`axios` 生产依赖、`/usr/local/bin/{ffmpeg,ffprobe,librempeg}`、许可证、`/data` 与 `/downloads`）。
 - 镜像配置与 `Dockerfile` 一致：`USER node`、`WORKDIR /app`、`EXPOSE 3000`、`CMD ["node","server/index.cjs"]`（保留基础镜像 `docker-entrypoint.sh` 入口点）、`HEALTHCHECK` 按 `HONGGUO_ROLE` 判定、环境变量 `NODE_ENV=production / PORT=3000 / HOST=0.0.0.0 / DATA_DIR=/data / DOWNLOAD_DIR=/downloads / NODE_OPTIONS=--disable-warning=ExperimentalWarning`。
@@ -105,7 +105,7 @@ docker compose --profile https up -d
 | 下载目录 | `./downloads` → `/downloads` | `x-hongguo.volumes[1]` | 相对 compose 文件所在目录；Linux 上改成宿主机路径时同样需 `mkdir` + `chown 1000:1000` |
 | 监听地址与端口 | `127.0.0.1:3000:3000` | `services.hongguo.ports` | 容器内固定 3000；对外暴露前先改令牌 |
 | 运行用户 | `"1000:1000"` | `x-hongguo.user` | 容器进程 uid/gid，需对宿主机挂载目录可写 |
-| 镜像标签 | `hongguo-full:0.1.25` | `x-hongguo.image` | 升级时改这里 |
+| 镜像标签 | `hongguo-full:0.1.26` | `x-hongguo.image` | 升级时改这里 |
 | 播放缓存上限 | `1024` MB | `services.hongguo.environment.HONGGUO_STREAM_CACHE_MB` | 在线播放本地准备缓存，最小 32，按 LRU 淘汰，跳过正在播放 |
 | Caddy 域名 / 端口 | `localhost` / `80, 443` | `services.caddy.environment` / `ports` | 仅 `https` profile |
 
@@ -140,7 +140,7 @@ docker run --rm -v hongguo-full_hongguo-data:/data -v "$PWD:/backup" alpine \
 
 - 镜像内置 `HEALTHCHECK`：api 角色请求 `http://127.0.0.1:3000/health`（返回 `{status:"ok", role}`），worker 角色直接通过。`docker inspect --format '{{.State.Health.Status}}' <容器>`。
 - `exec format error`：构建/运行在主机的原生架构上但镜像是 amd64；在 x86_64 机器构建，或用 `docker buildx build --platform linux/amd64` 后推送镜像再拉取（compose 已固定 `platform: linux/amd64`）。
-- `No such image: hongguo-full:0.1.25`（离线版 `pull_policy: never` 直接报错）：还没导入镜像，先 `docker load -i hongguo-full-0.1.25-linux-amd64.tar.gz`，再 `docker images hongguo-full` 确认标签；或把 `x-hongguo.image` 改成实际标签。
+- `No such image: hongguo-full:0.1.26`（离线版 `pull_policy: never` 直接报错）：还没导入镜像，先 `docker load -i hongguo-full-0.1.26-linux-amd64.tar.gz`，再 `docker images hongguo-full` 确认标签；或把 `x-hongguo.image` 改成实际标签。
 - 页面一直要求输入令牌 / 403：compose 里的 `HONGGUO_TOKEN` 与你地址栏 `?token=` 不一致；改完后 `docker compose up -d` 重建容器。
 - `database is locked` / 租约异常：`/data` 放到了网络卷，换回本地卷。
 - 页面能开但下载一直 `pending`：确认 `hongguo-worker`（或 api 角色同时消费）在跑，`docker compose ps` 看 worker 是否 `Up`。
@@ -152,7 +152,7 @@ docker run --rm -v hongguo-full_hongguo-data:/data -v "$PWD:/backup" alpine \
 
 极空间 Docker 网页端没有 Compose CLI，只能「导入镜像 + 新建项目粘贴 yaml」，且有几处硬性限制，因此单独提供 `deploy/zspace/docker-compose.yml`（说明见 `deploy/zspace/README.md`）：
 
-1. 把 `dist/hongguo-full-0.1.25-linux-amd64.tar.gz` 放到 NAS 的 `个人空间/docker compose/`（与已有镜像包同目录）；在 **Docker → 镜像 → 导入** 选中它，镜像列表出现 `hongguo-full` / `0.1.25`。
+1. 把 `dist/hongguo-full-0.1.26-linux-amd64.tar.gz` 放到 NAS 的 `个人空间/docker compose/`（与已有镜像包同目录）；在 **Docker → 镜像 → 导入** 选中它，镜像列表出现 `hongguo-full` / `0.1.26`。
 2. 在 **Docker → 项目 → 新建** 粘贴 `deploy/zspace/docker-compose.yml` 全文（项目名 `hongguo-full`），部署。
 3. 打开 `http://<NAS-IP>:3003/`（极空间版默认不启用访问令牌；如需令牌，取消 compose 中 `HONGGUO_TOKEN` 注释后重新部署，并用 `?token=<HONGGUO_TOKEN>` 首次进入）。
 4. 日志持续写入 `./data/logs/app.log`（5 MB 轮转，保留 4 份），在极空间文件管理或 Docker → 项目 → 日志查看。
@@ -172,6 +172,7 @@ docker run --rm -v hongguo-full_hongguo-data:/data -v "$PWD:/backup" alpine \
 
 ## 验证状态
 
+- 2026-12-31（0.1.26）：修复下载提交报「任务已达上限，请备份后维护任务库」。原因：队列上限 10000 条把全部未归档记录都算进去，任务库里 9886 集已完成下载 + 97 条合并记录把名额占满（总记录 18438）。修复：队列上限只统计未完成记录（queued/running/failed/cancelled/interrupted），已完成分集属于书库、只受总记录上限约束（`MAX_RECORDS` 50000 → 60000）；`taskCounts()` 增加 `pending`；`taskView` 去掉重复的 `videoInfo.title/aweme_id` 并把 `ep_title` 截断到 60 字；`sendJson` 在客户端支持时对 ≥2 KB 的 JSON 启用 gzip（实测 18341 条任务 22.7 MB → 1.3 MB）；「维护任务库」toast 显示总记录 / 未完成 / 备份大小。新增回归测试（已完成 9995 条仍可入队、未完成 10000 条拒绝入队、gzip 仅在客户端接受时启用）；`npm test` 48 项通过。
 - 2026-12-30（0.1.25）：合集版合并输出命名从 `S01Exx` 改为 `S00Exx`（`server/storage.cjs`、`web/src/titleMeta.mjs`），启动迁移会把旧的 `S01Exx.mp4` 自动重命名为 `S00Exx.mp4` 并更新任务记录 `output`/`outputName`；`合集版/<剧名>/season.nfo` 改为参照第一季 `分集版/<剧名>/<剧名> 第01季/season.nfo`（plot/premiered/year/thumb）与 `分集版/<剧名>/tvshow.nfo`（status/genre/uniqueid）生成，缺失时才回退在线元数据；`server/artifacts.cjs` 新增 NFO 读取与合成，完整合集目录再次调度或第一季 NFO 更新时同步刷新 `season.nfo`；新增测试，`npm test` 46 项通过。
 - 2026-12-28（0.1.24）：修复已下载分集搜索框放大镜图标与文字重叠。原因：全局 `.input-field` 的 `padding: 9px 12px` 在打包 CSS 中排在组件样式之后，覆盖了 `.dm-files-search-input` 的左右内边距；改为 `.dm-files-search-box .dm-files-search-input { height: 36px; padding: 0 34px; }` 提升优先级。`npm test` 45 项通过。
 - 2026-12-28（0.1.23）：「已下载分集」页签新增搜索框：按剧名 / 季号 / 集号（第N集、补零、SxxExx）/ 文件名实时过滤，多关键词空格分隔需全部命中；显示「匹配 x / y 集」，无结果支持一键清空搜索；分页与「全选本页 / 合并所选 / 删除所选」基于筛选结果；新增 UI 回归测试，`npm test` 45 项通过。

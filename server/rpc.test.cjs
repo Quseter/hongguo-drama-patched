@@ -169,3 +169,43 @@ test('rpc bridge: large download submissions fit the RPC body limit, oversized b
     assert.equal(oversized.body.success, false);
     assert.equal(oversized.body.error, '请求过大');
 });
+
+test('rpc bridge: large JSON responses are gzip-compressed only when the client accepts gzip', async t => {
+    const http = require('node:http');
+    const zlib = require('node:zlib');
+    const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-full-rpc-gzip-'));
+    const episodes = Array.from({ length: 60 }, (_, index) => ({ vid: String(7100000000000000000n + BigInt(index + 1)), vid_index: index + 1, title: `第 ${index + 1} 集` }));
+    const media = {
+        series: async id => ({ series_id: String(id), series_title: '长剧', cover: 'https://example.com/cover.jpg', total: episodes.length, episodes: episodes.map(ep => ({ ...ep })) }),
+        download: async () => {},
+    };
+    const app = createApp({ token: TOKEN, dataRoot, downloadRoot: path.join(dataRoot, 'downloads'), autoStart: false, media });
+    await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+    const { port } = app.server.address();
+    const base = `http://127.0.0.1:${port}`;
+    t.after(async () => { await app.close(); fs.rmSync(dataRoot, { recursive: true, force: true }); });
+
+    const queued = await call(base, 'hongguo-download-batch', [{ seriesId: '123', seriesTitle: '长剧', quality: 'auto', episodes }]);
+    assert.equal(queued.body.result.count, 60);
+
+    const raw = headers => new Promise((resolve, reject) => {
+        const request = http.request({ host: '127.0.0.1', port, path: '/api/rpc/get-download-tasks', method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}`, ...headers } }, response => {
+            const chunks = [];
+            response.on('data', chunk => chunks.push(chunk));
+            response.on('end', () => resolve({ headers: response.headers, body: Buffer.concat(chunks) }));
+        });
+        request.on('error', reject);
+        request.end(JSON.stringify({ args: [] }));
+    });
+
+    const gzipped = await raw({ 'Accept-Encoding': 'gzip' });
+    assert.equal(gzipped.headers['content-encoding'], 'gzip');
+    assert.ok(gzipped.body.length < 20 * 1024, `gzip body should be small (got ${gzipped.body.length} bytes)`);
+    const parsed = JSON.parse(zlib.gunzipSync(gzipped.body).toString('utf8'));
+    assert.equal(parsed.success, true);
+    assert.equal(parsed.result.length, 60);
+
+    const plain = await raw({});
+    assert.equal(plain.headers['content-encoding'], undefined);
+    assert.equal(JSON.parse(plain.body.toString('utf8')).result.length, 60);
+});

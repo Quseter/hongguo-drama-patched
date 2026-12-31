@@ -834,3 +834,36 @@ test('enqueue: corrected name/season renames finished files, restores archived r
     assert.equal(fs.existsSync(oldShowDir), false, 'the old empty show folder is cleaned up');
     assert.equal(queue.listTasks().filter(task => task.archived !== true).length, 2);
 });
+
+test('limit: finished downloads are library entries and never count toward the task limit', async t => {
+    const { store, queue } = setup(t);
+    store.tx(() => {
+        const insert = store.db.prepare('INSERT INTO tasks (id, status, type, data) VALUES (?, ?, ?, ?)');
+        for (let i = 0; i < 9995; i += 1) {
+            const id = `20000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+            const row = JSON.stringify({ id, type: 'download', seriesId: '999', vid: `7${i}`, episodeIndex: i + 1, quality: 'auto', status: 'completed', progress: 100 });
+            insert.run(id, 'completed', 'download', row);
+        }
+    });
+    const counts = store.taskCounts();
+    assert.deepEqual({ active: counts.active, pending: counts.pending }, { active: 9995, pending: 0 });
+
+    // A library of ~10k finished episodes (the real 极空间 library) must still accept new downloads.
+    const queued = await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }], quality: 'auto' });
+    assert.equal(queued.added, 1);
+
+    // Unfinished records are the queue that the limit guards.
+    const second = setup(t);
+    second.store.tx(() => {
+        const insert = second.store.db.prepare('INSERT INTO tasks (id, status, type, data) VALUES (?, ?, ?, ?)');
+        for (let i = 0; i < 10000; i += 1) {
+            const id = `30000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+            const row = JSON.stringify({ id, type: 'download', seriesId: '998', vid: `6${i}`, episodeIndex: i + 1, quality: 'auto', status: 'queued', progress: 0 });
+            insert.run(id, 'queued', 'download', row);
+        }
+    });
+    await assert.rejects(
+        () => second.queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }], quality: 'auto' }),
+        error => error.status === 409 && /未完成的下载任务已达上限/.test(error.message),
+    );
+});

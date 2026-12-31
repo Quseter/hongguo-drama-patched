@@ -1,6 +1,7 @@
 // Hongguo full: unified web shell server. Serves dist-react, the /api/rpc channel bridge and /api/files.
 'use strict';
 const http = require('node:http');
+const zlib = require('node:zlib');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -26,8 +27,20 @@ const MIME = {
 
 function sendJson(response, status, value, extraHeaders = null) {
     if (response.headersSent) return;
-    response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...(extraHeaders || {}) });
-    response.end(JSON.stringify(value));
+    const raw = JSON.stringify(value);
+    const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...(extraHeaders || {}) };
+    // Task listings for large libraries are tens of MB of very repetitive JSON. gzip (fast level)
+    // cuts them by roughly 10x, which keeps 下载管理 / 已下载分集 responsive over Wi-Fi and mobile.
+    const accept = String(response.req?.headers?.['accept-encoding'] || '');
+    if (!headers['Content-Encoding'] && raw.length >= 2048 && /\bgzip\b/i.test(accept)) {
+        headers['Content-Encoding'] = 'gzip';
+        headers['Vary'] = 'Accept-Encoding';
+        response.writeHead(status, headers);
+        response.end(zlib.gzipSync(raw, { level: 1 }));
+        return;
+    }
+    response.writeHead(status, headers);
+    response.end(raw);
 }
 
 // 256 KB is plenty for settings/control calls, but download submissions carry the per-episode
