@@ -8,6 +8,7 @@ const crypto = require('node:crypto');
 const { createSettings } = require('./settings.cjs');
 const { createHandlers } = require('./handlers.cjs');
 const { Storage, safeError } = require('./storage.cjs');
+const { Library } = require('./library.cjs');
 const { Queue } = require('./queue.cjs');
 const { Streams } = require('./stream.cjs');
 const { createHistory } = require('./history.cjs');
@@ -130,6 +131,16 @@ function createApp({
 
     const settings = createSettings({ dataRoot, downloadRoot });
     const store = new Storage(dataRoot, downloadRoot);
+    // Stage-2 library: folder-backed index of downloaded episodes (library.db). Finished download rows
+    // are migrated out of the task queue once, and merge tasks are rewired to library sources.
+    const library = new Library({ dataRoot, root: downloadRoot });
+    store.library = library;
+    try {
+        const migrated = library.migrateFromTasks(store);
+        if (migrated.migrated) console.log(`[library] 已把 ${migrated.migrated} 条已完成下载记录迁入已下载书库`);
+    } catch (error) {
+        console.warn(`[library] 已下载书库迁移失败：${error?.message || error}`);
+    }
     const history = createHistory({ dataRoot });
     const signFile = taskId => crypto.createHmac('sha256', tokenDigest).update(`file:${taskId}`).digest('hex').slice(0, 40);
     const fileUrl = taskId => `/api/files/${taskId}?sig=${signFile(taskId)}`;
@@ -158,7 +169,7 @@ function createApp({
     }
 
     const queue = new Queue({
-        store, media, settings, broadcast,
+        store, library, media, settings, broadcast,
         // The api role is the single-container default and also consumes downloads/merges; only worker-role
         // processes defer to polling and never host HTTP.
         fileUrl, autoStart: autoStart && role !== 'worker', pollMs: role === 'worker' ? pollMs : 0, artifacts: nfoService,
@@ -195,11 +206,18 @@ function createApp({
     }
 
     function serveArtifact(request, response, taskId) {
-        let task;
-        try { task = store.get(taskId); } catch { return sendJson(response, 404, { success: false, error: '任务不存在' }); }
-        if (task.status !== 'completed') return sendJson(response, 409, { success: false, error: '文件尚未完成' });
-        let file;
-        try { file = store.artifact(task).file; } catch (error) { return sendJson(response, 409, { success: false, error: safeError(error) }); }
+        let file = null;
+        let task = null;
+        try { task = store.get(taskId); } catch {}
+        if (task) {
+            if (task.status !== 'completed') return sendJson(response, 409, { success: false, error: '文件尚未完成' });
+            try { file = store.artifact(task).file; } catch (error) { return sendJson(response, 409, { success: false, error: safeError(error) }); }
+        } else {
+            // Finished downloads live in the library (folder-backed index), not in the task queue.
+            const entry = library.get(taskId);
+            if (!entry) return sendJson(response, 404, { success: false, error: '任务不存在' });
+            file = path.join(store.root, entry.path);
+        }
         let stat;
         try { stat = fs.lstatSync(file); } catch { return sendJson(response, 409, { success: false, error: '文件不可用' }); }
         let start = 0, end = stat.size - 1, status = 200;
@@ -225,7 +243,7 @@ function createApp({
             'Accept-Ranges': 'bytes',
             'Cache-Control': 'no-store',
             'X-Content-Type-Options': 'nosniff',
-            'Content-Disposition': `inline; filename="${task.id}.mp4"`,
+            'Content-Disposition': `inline; filename="${taskId}.mp4"`,
             ...(status === 206 ? { 'Content-Range': `bytes ${start}-${end}/${stat.size}` } : {}),
         };
         response.writeHead(status, headers);
@@ -336,11 +354,12 @@ function createApp({
         clients.clear();
         await new Promise(resolve => (server.listening ? server.close(resolve) : resolve()));
         server.closeIdleConnections?.();
+        library.close();
         store.close();
     }
 
     return {
-        server, settings, handlers, broadcast, close, queue, store, streams, history, account,
+        server, settings, handlers, broadcast, close, queue, store, library, streams, history, account,
         start: () => server.listen(Number(process.env.PORT || 3000), process.env.HOST || '127.0.0.1'),
     };
 }

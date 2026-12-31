@@ -618,3 +618,7 @@
   .dm-merge-columns { flex: initial; grid-template-columns: 1fr; }
   .dm-merge-columns .dm-merge-panel { min-height: 160px; max-height: 32vh; }
 }
+
+.dm-merged-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-secondary); cursor: pointer; white-space: nowrap; }
+.dm-merged-toggle input { width: 15px; height: 15px; }
+.dm-files-bar .dm-merge-tag { margin-left: 0; }

@@ -548,11 +548,13 @@ class Storage {
       ...(status === 'completed' ? { file: path.relative(this.root, verifiedFile || this.artifact(task).file) } : {}) };
   }
   save() { this.checkDataRoot(); }
-  add(tasks) {
+  add(tasks, options = {}) {
+    const requested = Number(options?.pendingLimit);
+    const pendingLimit = Number.isFinite(requested) && requested >= 100 ? Math.min(50000, Math.floor(requested)) : MAX_TASKS;
     this.tx(() => {
       const counts = this.taskCounts();
       const pendingNew = tasks.reduce((count, task) => count + (task.archived === true || task.status === 'completed' ? 0 : 1), 0);
-      if (counts.pending + pendingNew > MAX_TASKS) throw fail('未完成的下载任务已达上限，请先清理失败或已停止的任务', 409);
+      if (counts.pending + pendingNew > pendingLimit) throw fail(`未完成的下载任务已达上限（${pendingLimit} 条），请先清理失败或已停止的任务，或在设置里调高「队列任务上限」`, 409);
       if (counts.total + tasks.length > MAX_RECORDS) throw fail('任务库记录已达上限，请备份后维护任务库', 409);
       for (const task of tasks) this.insert(task);
       this.save();

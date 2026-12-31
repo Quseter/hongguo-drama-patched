@@ -2148,5 +2148,7 @@
   "清空搜索": "Clear search",
   "匹配 {0} / {1} 集": "{0} of {1} episodes match",
   "没有找到匹配的已下载分集": "No downloaded episodes match",
-  "换个剧名或集数试试，多个关键词用空格分隔。": "Try another title or episode number; separate multiple keywords with spaces."
+  "换个剧名或集数试试，多个关键词用空格分隔。": "Try another title or episode number; separate multiple keywords with spaces.",
+  "未完成任务上限": "Unfinished task limit",
+  "排队 / 下载中 / 失败 / 已停止的任务合计上限（默认 10000，可设 100~50000）。已下载分集不占名额；超出后新下载会提示先清理未完成任务。": "Total limit of queued / downloading / failed / stopped tasks (default 10000, range 100–50000). Downloaded episodes do not count; above the limit new downloads ask you to clear unfinished tasks first."
 }

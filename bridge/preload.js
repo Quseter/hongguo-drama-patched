@@ -359,6 +359,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // 下载管理
   getDownloadTasks: (options) => ipcRenderer.invoke('get-download-tasks', options),
+  getLibrary: () => ipcRenderer.invoke('get-library'),
   deleteTask: (taskId) => ipcRenderer.invoke('delete-task', taskId),
   deleteTasks: (taskIds) => ipcRenderer.invoke('delete-tasks', taskIds),
   archiveTasks: (taskIds) => ipcRenderer.invoke('archive-tasks', taskIds),

@@ -98,6 +98,12 @@ function readNfoFile(file) {
 
 function firstSeasonSeriesId(store, name) {
     try {
+        if (store.library) {
+            const entries = store.library.all()
+                .filter(entry => entry.seriesId && entry.seriesName === name && Number(entry.season) === 1)
+                .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+            return entries.length ? String(entries[0].seriesId) : '';
+        }
         const seasonOne = store.tasks
             .filter(task => task.type === 'download' && task.seriesId)
             .map(task => ({ task, meta: store.metaOf(task) }))
@@ -218,12 +224,19 @@ function createArtifactsService({ fetchMetadata = defaultFetchMetadata, download
         cover = thumbOf(path.join(seasonDir, 'season.nfo')) || thumbOf(path.join(showDir, 'tvshow.nfo'));
         if (!cover) {
             try {
-                const seasonOne = store.tasks
-                    .filter(task => task.type === 'download' && task.cover)
-                    .map(task => ({ task, meta: store.metaOf(task) }))
-                    .filter(({ meta }) => meta.seriesName === dirs.seriesName && meta.season === 1)
-                    .sort((a, b) => (Date.parse(b.task.updatedAt) || 0) - (Date.parse(a.task.updatedAt) || 0));
-                if (seasonOne.length) cover = String(seasonOne[0].task.cover).trim();
+                if (store.library) {
+                    const seasonOne = store.library.all()
+                        .filter(entry => entry.cover && entry.seriesName === dirs.seriesName && Number(entry.season) === 1)
+                        .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+                    if (seasonOne.length) cover = String(seasonOne[0].cover).trim();
+                } else {
+                    const seasonOne = store.tasks
+                        .filter(task => task.type === 'download' && task.cover)
+                        .map(task => ({ task, meta: store.metaOf(task) }))
+                        .filter(({ meta }) => meta.seriesName === dirs.seriesName && meta.season === 1)
+                        .sort((a, b) => (Date.parse(b.task.updatedAt) || 0) - (Date.parse(a.task.updatedAt) || 0));
+                    if (seasonOne.length) cover = String(seasonOne[0].task.cover).trim();
+                }
             } catch {}
         }
         return { posterFile, cover };

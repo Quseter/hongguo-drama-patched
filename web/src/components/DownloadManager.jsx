@@ -141,6 +141,9 @@ function DownloadManager({ onNavigate, active = true }) {
   const [fileQuery, setFileQuery] = useState('');
   const [expandedGroups, setExpandedGroups] = useState(new Set());
   const [fileSelected, setFileSelected] = useState(new Set());
+  const [libraryGroups, setLibraryGroups] = useState([]);
+  const [showMerged, setShowMerged] = useState(false);
+  const [expandedLibrary, setExpandedLibrary] = useState(new Set());
   const [confirmAsk, setConfirmAsk] = useState(null); // 删除确认（可勾选删除本地文件）
   const [mergeAsk, setMergeAsk] = useState(false);    // 合并格式选择 / 多选排队
   const [page, setPage] = useState(1);
@@ -160,7 +163,7 @@ function DownloadManager({ onNavigate, active = true }) {
   const mergeDialogGenerationRef = useRef(0);
   const activeRef = useRef(active);
   activeRef.current = active;
-  const requests = useRef({ tasks: 0, queue: 0, series: 0, merges: 0 });
+  const requests = useRef({ tasks: 0, queue: 0, series: 0, merges: 0, library: 0 });
   const taskIndex = useRef(new Map());
   const downloadedSeries = useRef(new Set());
 
@@ -307,7 +310,8 @@ function DownloadManager({ onNavigate, active = true }) {
   const loadSeriesList = useCallback(async () => {
     const request = ++requests.current.series;
     try {
-      const list = (await window.electronAPI.getSeriesList()) || [];
+      const raw = await window.electronAPI.getSeriesList();
+      const list = Array.isArray(raw) ? raw : [];
       if (!activeRef.current || request !== requests.current.series) return;
       setSeriesList(list);
     } catch (_) {}
@@ -318,6 +322,15 @@ function DownloadManager({ onNavigate, active = true }) {
     try {
       const list = (await window.electronAPI.getMergeTasks()) || [];
       if (activeRef.current && request === requests.current.merges) setMergeTasks(list);
+    } catch (_) {}
+  }, []);
+
+  const loadLibrary = useCallback(async () => {
+    const request = ++requests.current.library;
+    try {
+      const list = (await window.electronAPI.getLibrary()) || [];
+      if (!activeRef.current || request !== requests.current.library) return;
+      setLibraryGroups(Array.isArray(list) ? list : []);
     } catch (_) {}
   }, []);
 
@@ -342,8 +355,10 @@ function DownloadManager({ onNavigate, active = true }) {
     }, 1000);
     loadQueue();
     loadMergeTasks();
+    loadSeriesList();
+    loadLibrary();
     const patches = new Map();
-    let batchTimer = null, fullRefresh = false, reorder = false, seriesDirty = false, queueDirty = false;
+    let batchTimer = null, fullRefresh = false, reorder = false, seriesDirty = false, queueDirty = false, libraryDirty = false;
     const schedule = () => {
       if (batchTimer !== null) return;
       batchTimer = setTimeout(() => {
@@ -356,8 +371,9 @@ function DownloadManager({ onNavigate, active = true }) {
         }
         if (seriesDirty) loadSeriesList(false);
         if (queueDirty) loadQueue();
+        if (libraryDirty) loadLibrary();
         patches.clear();
-        fullRefresh = reorder = seriesDirty = queueDirty = false;
+        fullRefresh = reorder = seriesDirty = queueDirty = libraryDirty = false;
       }, 200);
     };
     const patchTask = (data, status, affectsOrder = false) => {
@@ -383,10 +399,11 @@ function DownloadManager({ onNavigate, active = true }) {
       }),
       window.electronAPI.onDownloadTaskAdded(() => { fullRefresh = seriesDirty = true; schedule(); }),
       window.electronAPI.onDownloadCompleted((data) => {
+        // The finished episode leaves 下载任务 and becomes a library row in 已下载.
         const sid = data?.hongguoInfo?.series_id ?? taskIndex.current.get(data?.id)?.hongguoInfo?.series_id;
         if (sid) downloadedSeries.current.add(String(sid));
-        seriesDirty = true;
-        patchTask({ ...data, progress: 100 }, 'completed', true);
+        fullRefresh = seriesDirty = libraryDirty = queueDirty = true;
+        schedule();
       }),
       window.electronAPI.onDownloadFailed((data) => {
         patchTask(data, 'failed', true);
@@ -395,7 +412,7 @@ function DownloadManager({ onNavigate, active = true }) {
         patchTask(data, 'stopped', true);
       }),
       window.electronAPI.onDownloadQueueChanged(() => {
-        fullRefresh = queueDirty = seriesDirty = true;
+        fullRefresh = queueDirty = seriesDirty = libraryDirty = true;
         schedule();
       }),
       window.electronAPI.onMergeTaskAdded(() => loadMergeTasks()),
@@ -411,6 +428,8 @@ function DownloadManager({ onNavigate, active = true }) {
       }),
       window.electronAPI.onMergeCompleted((data) => {
         loadMergeTasks();
+        libraryDirty = true;
+        schedule();
         if (data.cleanedCount || data.cleanupWarning) {
           refresh();
           loadSeriesList();
@@ -432,7 +451,7 @@ function DownloadManager({ onNavigate, active = true }) {
       if (polling || verifying) return;
       polling = true;
       try {
-        await Promise.all([loadQueue(), refresh(), loadMergeTasks()]);
+        await Promise.all([loadQueue(), refresh(), loadMergeTasks(), loadLibrary()]);
       } finally {
         polling = false;
       }
@@ -445,7 +464,7 @@ function DownloadManager({ onNavigate, active = true }) {
       clearTimeout(mergeTimer);
       for (const key of Object.keys(requests.current)) requests.current[key]++;
     };
-  }, [active, refresh, loadQueue, loadSeriesList, loadMergeTasks, showToast]);
+  }, [active, refresh, loadQueue, loadSeriesList, loadMergeTasks, loadLibrary, showToast]);
 
   const toggleSelect = (id) => {
     const next = new Set(selected);
@@ -499,41 +518,42 @@ function DownloadManager({ onNavigate, active = true }) {
         try {
           const ids = items.map((t) => t.id);
           const res = await window.electronAPI.deleteTasksWithFiles(ids, deleteFiles);
-          await Promise.all([refresh(), loadSeriesList()]);
+          setFileSelected((prev) => { const next = new Set(prev); for (const id of ids) next.delete(id); return next; });
+          await Promise.all([refresh(), loadLibrary(), loadSeriesList()]);
           if (!res?.success) {
             const progress = Number.isFinite(res?.count) && Number.isFinite(res?.freed)
               ? `已移除 ${res.count} 个任务记录，已释放 ${fmtSize(res.freed)}；` : '';
             throw new Error(progress + (res?.error || '删除失败，请重试'));
           }
           showToast(deleteFiles
-            ? `已删除 ${res.count} 个任务，释放 ${fmtSize(res.freed)}`
-            : `已删除 ${res.count} 个任务记录（本地文件已保留）`);
+            ? `已删除 ${res.count} 项，释放 ${fmtSize(res.freed)}`
+            : `已删除 ${res.count} 项记录（本地文件已保留，扫描不会重新加入）`);
         } catch (error) { showToast(error.message || '删除失败，请重试', 'error'); }
       },
     });
   };
 
-  /** 从下载任务列表移除：只归档记录，不删文件、不动已下载分集，合并仍可使用 */
-  const archiveTaskList = async (list, label) => {
+  /** 从下载任务移除未完成项：只删队列记录（尚未生成完成文件），不影响已下载分集 */
+  const removeQueueTasks = async (list, label) => {
     const items = (list || []).filter(Boolean);
     if (!items.length) return;
     const ids = items.map((t) => t.id);
     try {
-      const res = await window.electronAPI.archiveTasks(ids);
-      if (!res?.success) throw new Error(res?.error || '移除失败，请重试');
+      const res = await window.electronAPI.deleteTasksWithFiles(ids, false);
+      if (!res || (res.count === 0 && !res.success)) throw new Error(res?.error || '移除失败，请重试');
       setSelected((prev) => {
         const next = new Set(prev);
         for (const id of ids) next.delete(id);
         return next;
       });
       await refresh();
-      showToast(`已从下载任务移除${label ? `（${label}）` : ''}；已下载分集、本地文件与合并仍可使用`);
+      showToast(`已从下载任务移除${label ? `（${label}）` : ''}${res.count ? ` ${res.count} 项` : ''}`);
     } catch (error) { showToast(error.message || '移除失败，请重试', 'error'); }
   };
 
   const deleteSelected = async () => {
     if (selected.size === 0) return;
-    await archiveTaskList(activeTasks.filter((t) => selected.has(t.id)), `已选 ${selected.size} 集`);
+    await removeQueueTasks(activeTasks.filter((t) => selected.has(t.id)), `已选 ${selected.size} 集`);
   };
   const retrySelected = async () => {
     if (selected.size === 0) return;
@@ -555,13 +575,8 @@ function DownloadManager({ onNavigate, active = true }) {
     setMergeSelection(Array.isArray(preset) ? preset : []);
     setMergeAsk(true);
     loadMergeTasks().catch(() => {});
-    if (!Array.isArray(preset)) {
-      setMergePicking(true);
-      try { await loadSeriesList(true); } catch (_) {} finally { setMergePicking(false); }
-    } else {
-      // Preset picks (from 已下载分集) still fill the picker list in the background.
-      loadSeriesList(true).catch(() => {});
-    }
+    setMergePicking(true);
+    try { await loadSeriesList(); } catch (_) {} finally { setMergePicking(false); }
   };
 
   const closeMergeDialog = (force = false) => {
@@ -599,19 +614,19 @@ function DownloadManager({ onNavigate, active = true }) {
     setMergeSelection((prev) => prev.filter(item => String(item.seriesId) !== String(seriesId)));
   };
 
-  // 已下载分集里勾选若干集后：按剧集分组，每部剧按集数顺序合并成一个 mp4
+  // 已下载里勾选若干集后：按剧集分组，每部剧按集数顺序合并成一个 mp4
   const openMergeFromFiles = () => {
-    const picked = completedTasks.filter(task => fileSelected.has(task.id));
+    const picked = libraryEpisodes.filter(ep => fileSelected.has(ep.id));
     if (!picked.length) return;
     const groups = new Map();
-    for (const task of picked) {
-      const sid = String(task.hongguoInfo?.series_id || '');
-      if (!sid) continue;
-      if (!groups.has(sid)) groups.set(sid, { seriesId: sid, seriesTitle: task.hongguoInfo?.series_title || '', taskIds: [] });
-      groups.get(sid).taskIds.push(task.id);
+    for (const ep of picked) {
+      const sid = String(ep.series_id || '');
+      if (!/^\d{1,30}$/.test(sid)) continue;
+      if (!groups.has(sid)) groups.set(sid, { seriesId: sid, seriesTitle: ep.series_title || ep.series_name || '', taskIds: [] });
+      groups.get(sid).taskIds.push(ep.id);
     }
     const items = [...groups.values()];
-    if (!items.length) { showToast('所选分集缺少剧集信息，无法合并', 'error'); return; }
+    if (!items.length) { showToast('所选分集缺少剧集信息（可能是扫描补录的文件），无法合并', 'error'); return; }
     void openMergeDialog(items);
   };
 
@@ -735,12 +750,6 @@ function DownloadManager({ onNavigate, active = true }) {
     showToast(`已选中 ${ids.length} 项，可点「重试选中」重新下载`);
   };
 
-  const clearCompleted = async () => {
-    const done = scopedTasks.filter((t) => t.status === 'completed');
-    if (done.length === 0) return;
-    await archiveTaskList(done, `已完成的 ${done.length} 集`);
-  };
-
   // Progress updates change row values, not the established series/episode order.
   const taskById = useMemo(() => new Map(tasks.map(task => [task.id, task])), [tasks]);
   taskIndex.current = taskById;
@@ -774,47 +783,67 @@ function DownloadManager({ onNavigate, active = true }) {
     [scopedGroups, currentGroupPage],
   );
 
-  // 已下载分集：所有下载完成的分集，按剧名 + 集数排序
-  const completedTasks = useMemo(() => tasks
-    .filter(task => task.status === 'completed' && task.type !== 'merge')
-    .sort((a, b) => {
-      const titleA = a.hongguoInfo?.series_title || a.title || '';
-      const titleB = b.hongguoInfo?.series_title || b.title || '';
-      const byTitle = String(titleA).localeCompare(String(titleB), 'zh-CN', { numeric: true });
-      if (byTitle) return byTitle;
-      const bySeries = String(a.hongguoInfo?.series_id || '').localeCompare(String(b.hongguoInfo?.series_id || ''), 'zh-CN', { numeric: true });
-      return bySeries || (Number(a.hongguoInfo?.vid_index) || 0) - (Number(b.hongguoInfo?.vid_index) || 0);
-    }), [tasks]);
-  // 已下载分集搜索：按剧名、季号、集号、SxxExx、文件名匹配，多个关键词用空格分隔（需全部命中）。
+  // 已下载分集 = stage-2 library (folder-backed index), grouped by series + season like 下载任务.
+  const libraryEpisodes = useMemo(() => {
+    const out = [];
+    for (const group of libraryGroups) {
+      for (const ep of group.episodes || []) {
+        const seasonText = String(group.season || 1).padStart(2, '0');
+        const width = Math.max(2, String(ep.episode_number || ep.vid_index || 0).length);
+        out.push({
+          ...ep,
+          groupKey: group.key,
+          series_id: group.series_id || '', series_title: group.series_title || group.series_name || '', series_name: group.series_name || '',
+          season: group.season || 1, cover: group.cover || '',
+          episode_code: ep.episode_code || (ep.episode_number ? `S${seasonText}E${String(ep.episode_number).padStart(width, '0')}` : ''),
+          status: 'completed', totalBytes: Number(ep.size) || 0,
+        });
+      }
+    }
+    return out;
+  }, [libraryGroups]);
+  const libraryTotal = libraryEpisodes.length;
+  const mergedCount = useMemo(() => libraryEpisodes.filter(ep => ep.merged).length, [libraryEpisodes]);
+  // 已下载搜索：按剧名、季号、集号、SxxExx、标题、文件名匹配，多个关键词用空格分隔（需全部命中）。
   const fileQueryTerms = useMemo(() => fileQuery.trim().toLowerCase().split(/\s+/).filter(Boolean), [fileQuery]);
-  const filteredFiles = useMemo(() => {
-    if (!fileQueryTerms.length) return completedTasks;
-    return completedTasks.filter((task) => {
-      const info = task.hongguoInfo || {};
-      const epIndex = Number(info.vid_index) || 0;
-      const season = Number(info.season) || 0;
-      const seasonCode = String(season || 1).padStart(2, '0');
-      const ep = String(epIndex);
-      const epCode = `S${seasonCode}E${ep.padStart(2, '0')}`;
-      const text = [
-        info.series_title || '',
-        info.series_name || '',
-        season ? `第${season}季 第${seasonCode}季 S${seasonCode}` : '',
-        epIndex ? `第${ep}集 第${ep.padStart(3, '0')}集 ${ep.padStart(2, '0')} ${epCode}` : '',
-        info.episode_code || '',
-        task.title || '',
-        task.filename || '',
-      ].join(' ').toLowerCase();
-      return fileQueryTerms.every(term => text.includes(term));
-    });
-  }, [completedTasks, fileQueryTerms]);
-  const filePageCount = Math.max(1, Math.ceil(filteredFiles.length / PAGE_SIZE));
+  const libraryGroupsView = useMemo(() => {
+    const groups = [];
+    for (const group of libraryGroups) {
+      const seasonText = String(group.season || 1).padStart(2, '0');
+      const groupName = [group.series_title || '', group.series_name || ''].filter(Boolean).join(' ').toLowerCase();
+      const episodes = [];
+      let hiddenMerged = 0;
+      for (const ep of group.episodes || []) {
+        if (ep.merged && !showMerged) { hiddenMerged += 1; continue; }
+        const epIndex = Number(ep.vid_index) || 0;
+        const epNumber = Number(ep.episode_number) || epIndex;
+        const epCode = ep.episode_code || '';
+        if (fileQueryTerms.length) {
+          const text = [
+            groupName,
+            `第${group.season || 1}季 第${seasonText}季 S${seasonText}`,
+            epNumber ? `第${epNumber}集 第${String(epNumber).padStart(3, '0')}集 ${String(epNumber).padStart(2, '0')}` : '',
+            epCode, ep.title || '', ep.filename || '',
+          ].join(' ').toLowerCase();
+          if (!fileQueryTerms.every(term => text.includes(term))) continue;
+        }
+        episodes.push({ ...ep, groupKey: group.key });
+      }
+      if (!episodes.length) continue;
+      groups.push({ ...group, seasonText, hiddenMerged, visibleEpisodes: episodes, visibleCount: episodes.length });
+    }
+    return groups;
+  }, [libraryGroups, showMerged, fileQueryTerms]);
+  const visibleLibraryCount = useMemo(() => libraryGroupsView.reduce((sum, group) => sum + group.visibleCount, 0), [libraryGroupsView]);
+  const libraryBaseCount = showMerged ? libraryTotal : libraryTotal - mergedCount;
+  const filePageCount = Math.max(1, Math.ceil(libraryGroupsView.length / GROUP_PAGE_SIZE));
   const currentFilePage = Math.min(filePage, filePageCount);
-  const visibleFiles = useMemo(
-    () => filteredFiles.slice((currentFilePage - 1) * PAGE_SIZE, currentFilePage * PAGE_SIZE),
-    [filteredFiles, currentFilePage],
+  const visibleFileGroups = useMemo(
+    () => libraryGroupsView.slice((currentFilePage - 1) * GROUP_PAGE_SIZE, currentFilePage * GROUP_PAGE_SIZE),
+    [libraryGroupsView, currentFilePage],
   );
-  const fileAllSelected = visibleFiles.length > 0 && visibleFiles.every(task => fileSelected.has(task.id));
+  const visibleFileEpisodes = useMemo(() => visibleFileGroups.flatMap(group => group.visibleEpisodes), [visibleFileGroups]);
+  const fileAllSelected = visibleFileEpisodes.length > 0 && visibleFileEpisodes.every(ep => fileSelected.has(ep.id));
   const toggleFileSelect = (id) => setFileSelected((prev) => {
     const next = new Set(prev);
     if (next.has(id)) next.delete(id);
@@ -823,13 +852,28 @@ function DownloadManager({ onNavigate, active = true }) {
   });
   const toggleFilePage = () => setFileSelected((prev) => {
     const next = new Set(prev);
-    if (fileAllSelected) for (const task of visibleFiles) next.delete(task.id);
-    else for (const task of visibleFiles) next.add(task.id);
+    if (fileAllSelected) for (const ep of visibleFileEpisodes) next.delete(ep.id);
+    else for (const ep of visibleFileEpisodes) next.add(ep.id);
+    return next;
+  });
+  const toggleLibraryGroup = (key) => setExpandedLibrary((prev) => {
+    const next = new Set(prev);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  });
+  const toggleLibraryGroupSelect = (group) => setFileSelected((prev) => {
+    const next = new Set(prev);
+    const all = group.visibleEpisodes.every(ep => next.has(ep.id));
+    for (const ep of group.visibleEpisodes) {
+      if (all) next.delete(ep.id);
+      else next.add(ep.id);
+    }
     return next;
   });
   const deleteFileSelected = () => {
     if (!fileSelected.size) return;
-    askDelete(completedTasks.filter(task => fileSelected.has(task.id)), '删除已选分集');
+    askDelete(libraryEpisodes.filter(ep => fileSelected.has(ep.id)), '删除已选分集');
   };
   const mergeRunningCount = useMemo(
     () => mergeTasks.filter(task => task.status === 'running' || task.status === 'queued').length,
@@ -922,7 +966,7 @@ function DownloadManager({ onNavigate, active = true }) {
         <div className="dm-stats">
           <span className="stat stat-active">{t("进行中 ")}{t(activeCount)}</span>
           {retryingCount > 0 && <span className="stat stat-active">{t("等待重试 ")}{t(retryingCount)}</span>}
-          <span className="stat stat-done">{t("已完成 ")}{t(completedCount)}</span>
+          <span className="stat stat-done">{t("已下载 ")}{t(libraryTotal)}</span>
           <span className="stat stat-fail">{t("失败/停止 ")}{t(failedCount)}</span>
         </div>
       </div>
@@ -1022,20 +1066,17 @@ function DownloadManager({ onNavigate, active = true }) {
         <button className="btn btn-outline" onClick={retrySelected} disabled={retryableSelectedCount === 0}>
           <RefreshCw size={15} />{t("重试选中 (")}{t(retryableSelectedCount)})
         </button>
-        <button className="btn btn-outline" onClick={clearCompleted} disabled={completedCount === 0} title={t("从下载任务列表移除已完成记录（保留已下载分集与本地文件，可继续合并）")}>
-          <X size={15} />{t("清空已完成")}</button>
         <button className="btn btn-outline" onClick={clearSelection} disabled={selected.size === 0}>{t("取消选择")}</button>
         <button
           className="btn btn-outline"
           onClick={async () => {
             const r = await window.electronAPI.rescanDownloads();
-            await refresh();
-            await loadSeriesList();
+            await Promise.all([refresh(), loadLibrary(), loadSeriesList()]);
             showToast(r && r.success
-              ? (r.count > 0 ? `已从磁盘补回 ${r.count} 条下载记录` : '没有发现未登记的文件')
-              : '扫描失败');
+              ? (r.added > 0 ? `已从磁盘补录 ${r.added} 条分集记录` : r.removed > 0 ? `已移除 ${r.removed} 条磁盘上不存在的记录` : '已下载列表已是最新')
+              : (r?.error || '扫描失败，请检查下载目录权限'));
           }}
-          title={t("扫描下载目录，把磁盘上已有但列表里没有的文件补登记回来")}
+          title={t("扫描分集目录：把磁盘上已有但未登记的文件补录到已下载，并移除磁盘上已不存在的记录")}
         >
           <RefreshCw size={15} />{t("扫描下载目录")}</button>
         <button
@@ -1045,8 +1086,7 @@ function DownloadManager({ onNavigate, active = true }) {
               showToast('正在备份并维护任务库…');
               const r = await window.electronAPI.maintainTasks();
               if (!r?.success) throw new Error(r?.error || '维护任务库失败');
-              await refresh();
-              await loadSeriesList();
+              await Promise.all([refresh(), loadLibrary(), loadSeriesList()]);
               const details = [
                 r.after ? `共 ${r.after.total} 条记录，未完成 ${r.after.pending} 条` : '',
                 Number(r.backup?.bytes) ? `备份 ${(r.backup.bytes / 1048576).toFixed(1)} MB` : '',
@@ -1062,7 +1102,7 @@ function DownloadManager({ onNavigate, active = true }) {
           type="button"
           className="btn btn-outline dm-merge-trigger"
           onClick={() => openMergeDialog()}
-          disabled={merging || (seriesList.length === 0 && !tasks.some(task => task.status === 'completed'))}
+          disabled={merging || seriesList.length === 0}
           title={t("勾选多部已下载的短剧并调整顺序，按队列依次合并，每部剧输出一个 mp4")}
         >
           <Layers size={15} />
@@ -1081,7 +1121,7 @@ function DownloadManager({ onNavigate, active = true }) {
           {t("下载任务")}<span className="dm-tab-count">{taskGroups.length}</span>
         </button>
         <button type="button" role="tab" aria-selected={tab === 'files'} className={`dm-tab ${tab === 'files' ? 'active' : ''}`} onClick={() => setTab('files')}>
-          {t("已下载分集")}<span className="dm-tab-count">{completedTasks.length}</span>
+          {t("已下载分集")}<span className="dm-tab-count">{libraryBaseCount}</span>
         </button>
         <button type="button" role="tab" aria-selected={tab === 'merges'} className={`dm-tab ${tab === 'merges' ? 'active' : ''}`} onClick={() => { setTab('merges'); loadMergeTasks(); }}>
           {t("合并任务")}{mergeTasks.length > 0 && <span className="dm-tab-count">{mergeTasks.length}</span>}{mergeRunningCount > 0 && <span className="dm-tab-live">{t("进行中")}</span>}
@@ -1165,14 +1205,14 @@ function DownloadManager({ onNavigate, active = true }) {
         </div>
       )}
 
-      {/* 已下载分集 */}
+      {/* 已下载分集 = 已下载书库，按剧集+季号分组 */}
       {tab === 'files' && (
         <div className="dm-panel dm-panel-files">
-          {completedTasks.length === 0 ? (
+          {libraryTotal === 0 ? (
             <div className="dm-empty">
               <Film size={40} />
               <p>{t("暂无已下载分集")}</p>
-              <p className="dm-empty-sub">{t("下载完成后可在这里查看、删除分集，或勾选后合并。")}</p>
+              <p className="dm-empty-sub">{t("下载完成后会立即从「下载任务」移到「已下载」，可在这里按剧集展开、搜索、删除或勾选后合并。")}</p>
             </div>
           ) : (
             <>
@@ -1193,10 +1233,14 @@ function DownloadManager({ onNavigate, active = true }) {
                     </button>
                   )}
                 </div>
-                {fileQueryTerms.length > 0 && <span className="dm-files-search-count">{t("匹配 {0} / {1} 集", [filteredFiles.length, completedTasks.length])}</span>}
+                {fileQueryTerms.length > 0 && <span className="dm-files-search-count">{t("匹配 {0} / {1} 集", [visibleLibraryCount, libraryBaseCount])}</span>}
               </div>
               <div className="dm-files-bar">
-                <button type="button" className="btn btn-outline btn-sm" onClick={toggleFilePage}>
+                <label className="dm-merged-toggle" title={t("默认隐藏已合并的分集；开启后显示并保留「已合并」标记")}>
+                  <input type="checkbox" checked={showMerged} onChange={(event) => { setShowMerged(event.target.checked); setFilePage(1); }} />
+                  <span>{t("显示已合并")}{mergedCount > 0 ? `（${mergedCount} 集）` : ''}</span>
+                </label>
+                <button type="button" className="btn btn-outline btn-sm" onClick={toggleFilePage} disabled={visibleFileEpisodes.length === 0}>
                   <CheckSquare size={15} />{t(fileAllSelected ? '取消全选' : '全选本页')}
                 </button>
                 <button type="button" className="btn btn-outline btn-sm" onClick={openMergeFromFiles} disabled={fileSelected.size === 0} title={t("把所选分集按剧集分组、按集数顺序依次合并")}>
@@ -1205,40 +1249,92 @@ function DownloadManager({ onNavigate, active = true }) {
                 <button type="button" className="btn btn-outline btn-sm" onClick={deleteFileSelected} disabled={fileSelected.size === 0}>
                   <Trash2 size={15} />{t("删除所选（")}{fileSelected.size}{t(" 项）")}
                 </button>
-                <span className="dm-files-summary">{t("共 ")}{completedTasks.length}{t(" 集")}{fileQueryTerms.length > 0 ? ` · 匹配 ${filteredFiles.length} 集` : ''}{fileSelected.size > 0 ? ` · 已选 ${fileSelected.size} 集（跨页保留）` : ''}</span>
+                <span className="dm-files-summary">{t("共 ")}{libraryTotal}{t(" 集")}{mergedCount > 0 ? ` · 已合并 ${mergedCount} 集${showMerged ? '' : '（已隐藏）'}` : ''}{fileQueryTerms.length > 0 ? ` · 匹配 ${visibleLibraryCount} 集` : ''}{fileSelected.size > 0 ? ` · 已选 ${fileSelected.size} 集（跨页保留）` : ''}</span>
               </div>
-              {filteredFiles.length === 0 ? (
+              {libraryGroupsView.length === 0 ? (
                 <div className="dm-empty dm-files-empty">
                   <Search size={34} />
-                  <p>{t("没有找到匹配的已下载分集")}</p>
-                  <p className="dm-empty-sub">{t("换个剧名或集数试试，多个关键词用空格分隔。")}</p>
-                  <button type="button" className="btn btn-outline btn-sm" onClick={() => { setFileQuery(''); setFilePage(1); }}>{t("清空搜索")}</button>
+                  <p>{fileQueryTerms.length > 0 ? t("没有找到匹配的已下载分集") : t("已合并的分集默认隐藏")}</p>
+                  <p className="dm-empty-sub">{fileQueryTerms.length > 0 ? t("换个剧名或集数试试，多个关键词用空格分隔。") : t("勾选「显示已合并」即可查看已归档的分集。")}</p>
+                  {fileQueryTerms.length > 0 && <button type="button" className="btn btn-outline btn-sm" onClick={() => { setFileQuery(''); setFilePage(1); }}>{t("清空搜索")}</button>}
                 </div>
               ) : (
-              <div className="dm-files-list">
-                {visibleFiles.map((task) => {
-                  const checked = fileSelected.has(task.id);
-                  const size = Number(task.totalBytes) || Number(task.receivedBytes) || 0;
-                  const seriesTitle = task.hongguoInfo?.series_title || task.title || '';
-                  const epIndex = Number(task.hongguoInfo?.vid_index) || 0;
+              <div className="dm-list dm-groups">
+                {visibleFileGroups.map((group) => {
+                  const expanded = expandedLibrary.has(group.key);
+                  const selectedCount = group.visibleEpisodes.filter(ep => fileSelected.has(ep.id)).length;
+                  const allInGroupSelected = selectedCount > 0 && selectedCount === group.visibleEpisodes.length;
                   return (
-                    <div key={task.id} className={`dm-file-row ${checked ? 'selected' : ''}`} onClick={() => toggleFileSelect(task.id)}>
-                      <input type="checkbox" className="dm-task-select" aria-label={t("选择 {0}", [task.title || task.filename])} checked={checked} onClick={(event) => event.stopPropagation()} onChange={() => toggleFileSelect(task.id)} />
-                      <div className="dm-task-cover">
-                        {task.videoInfo?.cover ? <img src={task.videoInfo.cover} alt="" /> : <div className="cover-placeholder"><Film size={18} /></div>}
-                      </div>
-                      <div className="dm-task-body">
-                        <div className="dm-task-title">{seriesTitle}{epIndex ? ` · ${episodeLabel(task)}` : ''}</div>
-                        <div className="dm-task-meta">
-                          <span className="status-tag status-completed">{t("已完成")}</span>
-                          <span className="dm-size">{task.filename || task.title || ''}</span>
-                          {size > 0 && <span className="dm-size">{fmtBytes(size)}</span>}
+                    <div key={group.key} className={`dm-group ${expanded ? 'expanded' : ''}`}>
+                      <div className={`dm-task dm-group-row ${selectedCount > 0 ? 'selected' : ''}`} onClick={() => toggleLibraryGroup(group.key)}>
+                        <input
+                          className="dm-task-select"
+                          type="checkbox"
+                          aria-label={t(`选择 ${group.series_name} 第${group.seasonText}季`)}
+                          checked={allInGroupSelected}
+                          ref={(el) => { if (el) el.indeterminate = selectedCount > 0 && !allInGroupSelected; }}
+                          onClick={(event) => event.stopPropagation()}
+                          onChange={() => toggleLibraryGroupSelect(group)}
+                        />
+                        <div className="dm-task-cover">
+                          {group.cover ? <img src={group.cover} alt="" /> : <div className="cover-placeholder"><Film size={18} /></div>}
+                        </div>
+                        <div className="dm-task-body">
+                          <div className="dm-task-title">{group.series_name || group.series_title} 第{group.seasonText}季</div>
+                          <div className="dm-task-meta">
+                            <span className="dm-size">{t("共 {0} 集", [group.total])}</span>
+                            {group.mergedAll && <span className="dm-merge-tag">{t("已合并")}</span>}
+                            {!group.mergedAll && group.merged > 0 && <span className="dm-size">{t("已合并 {0} 集", [group.merged])}</span>}
+                            {group.bytes > 0 && <span className="dm-size">{fmtBytes(group.bytes)}</span>}
+                          </div>
+                        </div>
+                        <div className="dm-task-actions" onClick={(event) => event.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="icon-btn dm-group-toggle"
+                            aria-expanded={expanded}
+                            aria-label={t(expanded ? '收起分集' : '展开分集')}
+                            title={t(expanded ? '收起分集' : '展开分集')}
+                            onClick={() => toggleLibraryGroup(group.key)}
+                          >
+                            {expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+                          </button>
                         </div>
                       </div>
-                      <div className="dm-task-actions" onClick={(event) => event.stopPropagation()}>
-                        <button type="button" className="icon-btn" title={t("打开文件夹")} onClick={() => openTaskFolder(task.id)}><Folder size={16} /></button>
-                        <button type="button" className="icon-btn icon-btn-danger" title={t("删除分集（可选是否同时删除本地文件）")} onClick={() => askDelete([task], `删除《${seriesTitle}》${episodeLabel(task) || `第 ${epIndex} 集`}`)}><Trash2 size={16} /></button>
-                      </div>
+                      {expanded && (
+                        <div className="dm-group-episodes">
+                          {group.visibleEpisodes.map((ep) => {
+                            const checked = fileSelected.has(ep.id);
+                            const epNumber = Number(ep.episode_number) || Number(ep.vid_index) || 0;
+                            const epCode = ep.episode_code || '';
+                            const row = libraryEpisodes.find(item => item.id === ep.id) || ep;
+                            return (
+                              <div key={ep.id} className={`dm-task dm-episode ${checked ? 'selected' : ''}`} onClick={() => toggleFileSelect(ep.id)}>
+                                <input className="dm-task-select" type="checkbox" aria-label={t(`选择 ${group.series_name} ${epCode || ''}`)} checked={checked} onClick={(event) => event.stopPropagation()} onChange={() => toggleFileSelect(ep.id)} />
+                                <div className="dm-task-body">
+                                  <div className="dm-task-title">{[epCode, ep.title].filter(Boolean).join(' ') || ep.filename || `第 ${epNumber} 集`}</div>
+                                  <div className="dm-task-meta">
+                                    <span className="status-tag status-completed">{t("已完成")}</span>
+                                    {ep.merged && <span className="dm-merge-tag">{t("已合并")}</span>}
+                                    {ep.filename && <span className="dm-size">{ep.filename}</span>}
+                                    {Number(ep.size) > 0 && <span className="dm-size">{fmtBytes(Number(ep.size))}</span>}
+                                  </div>
+                                </div>
+                                <div className="dm-task-actions" onClick={(event) => event.stopPropagation()}>
+                                  <button
+                                    type="button"
+                                    className="icon-btn icon-btn-danger"
+                                    title={t("删除分集（可选是否同时删除本地文件）")}
+                                    onClick={() => askDelete([row], `删除《${group.series_name}》${epCode || `第 ${epNumber} 集`}`)}
+                                  >
+                                    <Trash2 size={16} />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1310,7 +1406,7 @@ function DownloadManager({ onNavigate, active = true }) {
             <CheckSquare size={15} />{t(allSelected ? '取消全选' : '全选')}
           </button>
           <button className="btn btn-outline btn-sm" onClick={deleteSelected} disabled={selected.size === 0}
-            title={t("从下载任务列表移除已选任务（保留已下载分集与本地文件，仍可合并）")}>
+            title={t("从下载任务列表移除已选任务（只删队列记录，不影响已下载分集）")}>
             <Trash2 size={15} />{t("移除已选（")}{t(selected.size)}{t("集）")}</button>
           <span>{t("共 {0} 部", [scopedGroups.length])}{t(" · 共 {1} 集", [scopedTasks.length])}{t(" · 当前 {0}-{1} 部", [scopedGroups.length ? (currentGroupPage - 1) * GROUP_PAGE_SIZE + 1 : 0, Math.min(currentGroupPage * GROUP_PAGE_SIZE, scopedGroups.length)])}{selected.size > 0 ? ` · 已选 ${selected.size} 集（跨页保留）` : ''}</span>
         </div>
@@ -1355,7 +1451,7 @@ function DownloadManager({ onNavigate, active = true }) {
                   <div className="dm-task-body">
                     <div className="dm-task-title">{group.title}</div>
                     <div className="dm-task-meta">
-                      <span className="dm-size">{t("已下载 {0} / {1} 集", [group.completed, group.total])}</span>
+                      <span className="dm-size">{t("队列中 {0} 集", [group.total])}</span>
                       {group.failed > 0 && <span className="dm-error">{t("失败 {0}", [group.failed])}</span>}
                       {group.stopped > 0 && <span className="dm-size">{t("已停止 {0}", [group.stopped])}</span>}
                       {group.waiting > 0 && <span className="dm-size">{t("等待重试 {0}", [group.waiting])}</span>}
@@ -1377,7 +1473,7 @@ function DownloadManager({ onNavigate, active = true }) {
                         <RefreshCw size={14} />{t("重试失败")}
                       </button>
                     )}
-                    <button type="button" className="btn btn-outline btn-sm dm-group-remove" title={t("从下载任务列表移除（保留已下载分集与本地文件，可继续合并）")} onClick={() => archiveTaskList(group.tasks, `《${group.title}》${group.total} 集`)}>
+                    <button type="button" className="btn btn-outline btn-sm dm-group-remove" title={t("从下载任务移除该剧未完成的任务（只删队列记录）")} onClick={() => removeQueueTasks(group.tasks, `《${group.title}》${group.total} 集`)}>
                       {t("移除")}
                     </button>
                     <button
@@ -1453,8 +1549,8 @@ function DownloadManager({ onNavigate, active = true }) {
                             </button>
                             <button
                               className="icon-btn icon-btn-danger"
-                              title={t("从下载任务列表移除（保留已下载分集与本地文件，可继续合并）")}
-                              onClick={() => archiveTaskList([task], `《${task.hongguoInfo && task.hongguoInfo.series_title ? task.hongguoInfo.series_title : ''}》第 ${task.hongguoInfo ? task.hongguoInfo.vid_index : ''} 集`)}
+                              title={t("从下载任务移除（只删队列记录）")}
+                              onClick={() => removeQueueTasks([task], `《${task.hongguoInfo && task.hongguoInfo.series_title ? task.hongguoInfo.series_title : ''}》第 ${task.hongguoInfo ? task.hongguoInfo.vid_index : ''} 集`)}
                             >
                               <Trash2 size={16} />
                             </button>

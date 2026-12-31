@@ -5,7 +5,7 @@ const path = require('node:path');
 const { DEFAULT_USER_SOURCE_ORDER, DEFAULT_USER_DISABLED_SOURCES } = require('../core/native/source-order');
 
 const EDITABLE_KEYS = [
-    'name_format', 'max_concurrent', 'max_concurrent_transcode', 'ui_zoom', 'download_quality', 'download_codec',
+    'name_format', 'max_concurrent', 'max_concurrent_transcode', 'max_queue_tasks', 'ui_zoom', 'download_quality', 'download_codec',
     'download_encoder', 'download_allow_lower_quality', 'download_metadata', 'custom_sources', 'playback_source_order',
     'playback_disabled_sources', 'auto_delete_watched', 'compat_mode', 'background_compat_transcode', 'lights_off_mode',
     'tray_enabled', 'mouse_passthrough_key', 'auto_next_season', 'taste_prefer_tags', 'taste_block_tags',
@@ -22,6 +22,7 @@ function createSettings({ dataRoot, downloadRoot }) {
         name_format: '剧名 集数',
         max_concurrent: 3,
         max_concurrent_transcode: 1,
+        max_queue_tasks: 10000,
         ui_zoom: 1,
         download_quality: 'auto',
         download_codec: 'h264',

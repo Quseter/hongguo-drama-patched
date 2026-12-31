@@ -329,6 +329,7 @@ export function installBridge() {
   api.enqueuePendingSync = (...args) => rpc('sqlite-pending-enqueue', args);
   api.flushPendingSync = (...args) => rpc('sqlite-pending-flush', args);
   api.getDownloadTasks = (...args) => rpc('get-download-tasks', args);
+  api.getLibrary = (...args) => rpc('get-library', args);
   api.deleteTask = (...args) => rpc('delete-task', args);
   api.deleteTasks = (...args) => rpc('delete-tasks', args);
   api.archiveTasks = (...args) => rpc('archive-tasks', args);

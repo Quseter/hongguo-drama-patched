@@ -102,13 +102,27 @@ async function download(task, store, signal, update) {
   } finally { fs.rmSync(work, { recursive: true, force: true }); }
 }
 async function merge(task, store, signal, update) {
-  const inputs = task.taskIds.map(id => store.get(id)).sort((a, b) => a.episodeIndex - b.episodeIndex);
-  const ordered = inputs.map(input => {
-    if (input.type !== 'download' || input.status !== 'completed' || input.seriesId !== task.seriesId) throw fail('只能合并同剧已完成的下载');
-    return { path: store.output(input), vid_index: input.episodeIndex };
-  });
+  let ordered;
+  if (Array.isArray(task.sources) && task.sources.length) {
+    // Library entries carry their own relative path (finished downloads live in library.db, not in tasks).
+    ordered = task.sources
+      .map(source => ({ path: path.join(store.root, source.path), vid_index: Number(source.episodeIndex) || 0, quality: source.quality || 'auto' }))
+      .sort((a, b) => a.vid_index - b.vid_index);
+  } else {
+    // Legacy merge task still referencing completed download rows in the task store.
+    const inputs = task.taskIds.map(id => store.get(id)).sort((a, b) => a.episodeIndex - b.episodeIndex);
+    ordered = inputs.map(input => {
+      if (input.type !== 'download' || input.status !== 'completed' || input.seriesId !== task.seriesId) throw fail('只能合并同剧已完成的下载');
+      return { path: store.output(input), vid_index: input.episodeIndex, quality: input.quality };
+    });
+  }
   const infos = [];
-  for (let i = 0; i < ordered.length; i++) infos.push(await verify(ordered[i].path, inputs[i].quality, signal));
+  for (let i = 0; i < ordered.length; i++) {
+    let available = false;
+    try { const stat = fs.lstatSync(ordered[i].path); available = stat.isFile() && !stat.isSymbolicLink() && stat.size > 0; } catch {}
+    if (!available) throw fail(`第 ${ordered[i].vid_index} 集文件不可用，请重新下载`);
+    infos.push(await verify(ordered[i].path, ordered[i].quality || 'auto', signal));
+  }
   const duration = infos.reduce((sum, info) => sum + info.duration, 0);
   const output = store.output(task);
   const staging = fs.mkdtempSync(path.join(store.directory(task), '.download-'));

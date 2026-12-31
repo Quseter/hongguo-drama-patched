@@ -121,11 +121,12 @@ function metaFromOptions(options) {
 }
 
 class Queue {
-  constructor({ store, media, settings, broadcast = () => {}, fileUrl = null, owner = crypto.randomUUID(), leaseMs = LEASE_MS, autoStart = true, pollMs = 0, artifacts = null, retryDelays = null }) {
+  constructor({ store, media, settings, broadcast = () => {}, fileUrl = null, owner = crypto.randomUUID(), leaseMs = LEASE_MS, autoStart = true, pollMs = 0, artifacts = null, retryDelays = null, library = null }) {
     this.store = store;
     this.media = media;
     this.settings = settings;
     this.artifacts = artifacts;
+    this.library = library;
     this.broadcast = payload => { try { broadcast(payload.event, payload.data); } catch {} };
     this.fileUrl = fileUrl;
     this.owner = owner;
@@ -160,10 +161,20 @@ class Queue {
     if (this.started) return;
     this.started = true;
     if (this.autoStart) setImmediate(() => this.drain());
+    // Reconcile the 已下载 library with the folder tree in the background (never blocks startup).
+    if (this.library) setImmediate(() => { this.rescanLibrary({ silent: true }).catch(() => {}); });
     if (this.pollMs > 0) {
       // Not unref'd: in worker-only mode this timer is what keeps the process alive.
       this.pollTimer = setInterval(() => { if (!this.stopped) this.drain(); }, this.pollMs);
     }
+  }
+
+  // 未完成任务（排队/下载中/失败/已停止）的上限，可在设置页调整（max_queue_tasks，默认 10000）。
+  queueLimit() {
+    let value = MAX_TASKS;
+    try { value = Number(this.settings?.get?.()?.max_queue_tasks); } catch {}
+    if (!Number.isFinite(value) || value < 100) value = MAX_TASKS;
+    return Math.max(100, Math.min(50000, Math.floor(value)));
   }
 
   concurrency() {
@@ -314,6 +325,7 @@ class Queue {
         if (!lost && !storageFailed && task.status === 'running') {
           if (task.type === 'merge') await this.finalizeMerge(task);
           if (!this.store.completeOwned(task, this.owner)) lost = true;
+          else if (task.type === 'download') this.moveCompletedToLibrary(task);
         }
       } catch (error) {
         if (!lost && !storageFailed) {
@@ -351,6 +363,24 @@ class Queue {
     })().catch(() => { this.stopped = true; });
     this.jobs.add(job);
     job.finally(() => this.jobs.delete(job)).catch(() => {});
+  }
+
+  // Stage 2: a finished download leaves the queue table and becomes a library entry (same id), so
+  // 下载任务 only keeps unfinished work and 已下载 (folder-backed index) owns the library.
+  moveCompletedToLibrary(task) {
+    if (!this.library) return;
+    try {
+      const view = this.taskView(task);
+      const rel = this.store.relativeArtifactPath(task);
+      const entry = this.library.entryFromTask(this.store, task, rel);
+      this.library.put(entry);
+      this.library.writeSidecar(this.store.root, entry);
+      this.store.remove([task.id]);
+      this.emit('download-completed', { id: task.id, path: rel, actualQuality: null, qualityNotice: '', hongguoInfo: view.hongguoInfo });
+      this.emit('library-changed', {});
+    } catch (error) {
+      console.warn(`[queue] 写入已下载书库失败：${error?.message || error}`);
+    }
   }
 
   announce(id) {
@@ -461,7 +491,8 @@ class Queue {
   }
 
   listTasks() {
-    const views = this.store.tasks.filter(task => task.type === 'download').map(task => this.taskView(task));
+    // Stage 1 only: unfinished queue rows. Finished downloads move to the 已下载 library on completion.
+    const views = this.store.tasks.filter(task => task.type === 'download' && task.status !== 'completed').map(task => this.taskView(task));
     return downloadTaskView(views, { hasCompleteFile: () => true });
   }
 
@@ -531,96 +562,73 @@ class Queue {
     const canonicalTitle = String(seriesTitle || '').trim() || String(detail?.series_title || '').trim() || '未命名短剧';
     const canonicalSeriesId = String(detail?.series_id || sid);
     const meta = normalizeDownloadMeta({ seriesTitle: canonicalTitle, seriesName, season, episodeOffset });
+    const desiredSeriesName = safeSeriesName(meta.seriesName);
     const totalEpisodes = Math.max(Number(detail?.total) || 0, ...chosen.map(episode => Number(episode.vid_index) || 0));
-    const maxEpisodeNumber = Math.max(1, totalEpisodes + meta.episodeOffset);
+    const libraryEntries = this.library ? this.library.all().filter(entry => entry.seriesId === canonicalSeriesId) : [];
     let existingWidth = 0;
     let maxExistingEpisode = 0;
+    for (const entry of libraryEntries) {
+      if (entry.seriesName !== desiredSeriesName || Number(entry.season) !== meta.season) continue;
+      existingWidth = Math.max(existingWidth, Number(entry.episodeWidth) || 0);
+      maxExistingEpisode = Math.max(maxExistingEpisode, (Number(entry.episodeIndex) || 0) + meta.episodeOffset);
+    }
     for (const task of this.store.tasks) {
       if (task.type !== 'download' || String(task.seriesId) !== canonicalSeriesId) continue;
       const taskMeta = this.store.metaOf(task);
-      if (taskMeta.seriesName !== safeSeriesName(meta.seriesName) || taskMeta.season !== meta.season) continue;
+      if (taskMeta.seriesName !== desiredSeriesName || taskMeta.season !== meta.season) continue;
       existingWidth = Math.max(existingWidth, Number(task.episodeWidth) || 0);
       maxExistingEpisode = Math.max(maxExistingEpisode, (Number(task.episodeIndex) || 0) + meta.episodeOffset);
     }
     const episodeTotal = Math.max(totalEpisodes, maxExistingEpisode);
     const episodeWidth = Math.max(2, existingWidth, String(Math.max(1, totalEpisodes + meta.episodeOffset, maxExistingEpisode)).length);
     const now = new Date().toISOString();
+    const limit = this.queueLimit();
 
     let added, tasks, requeued = 0, renamed = 0, reused = 0;
     try {
       ({ added, tasks, requeued, renamed, reused } = this.store.tx(() => {
         const all = this.store.tasks;
-        // Only unfinished records form the queue that MAX_TASKS guards; finished downloads are the library.
-        const pendingCount = all.reduce((count, task) => count + (task.archived === true || task.status === 'completed' ? 0 : 1), 0);
-        if (pendingCount + chosen.length > MAX_TASKS) throw fail('未完成的下载任务已达上限，请先清理失败或已停止的任务', 409);
+        // Stage-1 queue cap: only unfinished download records count; finished downloads live in the library.
+        const pendingCount = all.reduce((count, task) => count + (task.type === 'download' && task.status !== 'completed' ? 1 : 0), 0);
+        if (pendingCount + chosen.length > limit) throw fail(`未完成的下载任务已达上限（${limit} 条），请先清理失败或已停止的任务，或在设置里调高「队列任务上限」`, 409);
         if (all.length + chosen.length > MAX_RECORDS) throw fail('任务库记录已达上限，请备份后维护任务库', 409);
         const added = [], tasks = [];
         let requeued = 0, renamed = 0, reused = 0;
-        const desiredSeriesName = safeSeriesName(meta.seriesName);
-        const metaOfTask = task => {
-          const current = this.store.metaOf(task);
-          return { changed: current.seriesName !== desiredSeriesName || current.season !== meta.season || current.episodeOffset !== meta.episodeOffset, current };
-        };
         for (const ep of chosen) {
           const activeDifferent = all.find(task => task.type === 'download' && String(task.seriesId) === canonicalSeriesId
             && task.vid === ep.vid && task.quality !== requestedQuality && ['queued', 'running'].includes(task.status));
           if (activeDifferent) throw fail('同一集已有其他清晰度的下载任务，请先停止该任务再重新选择', 409);
-          let existing = all.find(task => task.type === 'download' && String(task.seriesId) === canonicalSeriesId
-            && task.vid === ep.vid && task.quality === requestedQuality && ['queued', 'running', 'completed'].includes(task.status));
-          if (existing?.status === 'completed') {
-            const { changed: metaChanged } = metaOfTask(existing);
-            let valid = true;
-            try { this.store.artifact(existing); } catch (error) {
-              if (error.code !== 'ARTIFACT_INVALID') throw error;
-              valid = false;
-            }
-            if (valid && metaChanged) {
-              // The confirmed 剧名/季号/偏移 changed: move the finished file to the corrected path instead of re-downloading.
-              if (this.relocateCompleted(existing, {
-                seriesTitle: canonicalTitle, seriesName: meta.seriesName, season: meta.season,
-                episodeOffset: meta.episodeOffset, episodeTotal, episodeWidth,
-              })) {
-                delete existing.archived; delete existing.archivedAt;
-                existing.updatedAt = now;
-                this.store.write(existing);
-                renamed += 1;
-                tasks.push(existing);
-                continue;
-              }
-            } else if (valid) {
-              // Re-requesting an episode that was removed from the task list brings it back into view.
-              if (existing.archived === true) { delete existing.archived; delete existing.archivedAt; existing.updatedAt = now; this.store.write(existing); }
-              reused += 1;
-              tasks.push(existing);
-              continue;
-            }
-            // Missing/corrupt file, or the rename failed: re-download at the confirmed name/season/offset,
-            // and bring the record back into the visible task list (never leave it archived).
-            this.store.quarantineArtifact(existing);
-            Object.assign(existing, {
-              status: 'queued', progress: 0, error: '', artifact: null, updatedAt: now,
-              seriesTitle: canonicalTitle, seriesName: meta.seriesName, season: meta.season,
-              episodeOffset: meta.episodeOffset, episodeTotal, episodeWidth,
-            });
-            delete existing.archived; delete existing.archivedAt;
-            delete existing.retryAt; delete existing.sourceRetries; delete existing.sourceRetryLimit;
-            this.store.write(existing);
-            requeued += 1;
-            added.push(existing);
-            tasks.push(existing);
-            continue;
-          }
+          const existing = all.find(task => task.type === 'download' && String(task.seriesId) === canonicalSeriesId
+            && task.vid === ep.vid && task.quality === requestedQuality && ['queued', 'running'].includes(task.status));
           if (existing) {
+            const current = this.store.metaOf(existing);
+            const metaChanged = current.seriesName !== desiredSeriesName || current.season !== meta.season || current.episodeOffset !== meta.episodeOffset;
             if (existing.status === 'queued') {
               const updates = { seriesTitle: canonicalTitle, seriesName: meta.seriesName, season: meta.season, episodeOffset: meta.episodeOffset, episodeTotal, episodeWidth };
               let dirty = false;
               for (const [key, value] of Object.entries(updates)) if (existing[key] !== value) { existing[key] = value; dirty = true; }
-              if (existing.archived === true) { delete existing.archived; delete existing.archivedAt; dirty = true; }
               if (dirty) this.store.write(existing);
-            } else if (existing.status === 'running' && metaOfTask(existing).changed) {
+            } else if (existing.status === 'running' && metaChanged) {
               throw fail('该集正在下载，如需修改剧名、季号或偏移量请先停止后再重新提交', 409);
             }
             tasks.push(existing); continue;
+          }
+          // Already downloaded? (stage-2 library, matched by vid first, then by episode number)
+          const hit = libraryEntries.find(entry => entry.vid && String(entry.vid) === ep.vid)
+            || libraryEntries.find(entry => Number(entry.episodeIndex) === Number(ep.vid_index));
+          if (hit) {
+            const changed = hit.seriesName !== desiredSeriesName || Number(hit.season) !== meta.season || Number(hit.episodeOffset) !== meta.episodeOffset;
+            const fileOk = this.libraryFileOk(hit);
+            if (fileOk && !changed) { reused += 1; continue; }
+            if (fileOk && changed && this.relocateLibraryEntry(hit, {
+              seriesTitle: canonicalTitle, seriesName: meta.seriesName, season: meta.season,
+              episodeOffset: meta.episodeOffset, episodeTotal, episodeWidth,
+            })) {
+              renamed += 1; continue;
+            }
+            // Missing file (or the rename failed): drop the stale index row and download again.
+            if (!fileOk) this.library.remove([hit.id]);
+            requeued += 1;
           }
           const task = {
             id: crypto.randomUUID(), type: 'download', seriesId: canonicalSeriesId, seriesTitle: canonicalTitle,
@@ -641,6 +649,7 @@ class Queue {
     }
     for (const task of added) this.emit('download-task-added', this.taskView(task));
     if (added.length || renamed) this.emit('download-queue-changed', {});
+    if (renamed) this.emit('library-changed', {});
     if (this.autoStart && added.length) setImmediate(() => this.drain());
     if (this.artifacts) {
       try {
@@ -654,13 +663,26 @@ class Queue {
     return { tasks: tasks.map(task => this.taskView(task)), added: added.length, requested: chosen.length, requeued, renamed, reused };
   }
 
-  // Move a completed download to the path for a corrected 剧名 / 季号 / 偏移量 and refresh its fingerprint.
-  relocateCompleted(task, updated) {
+  libraryFileOk(entry) {
     try {
-      const source = this.store.output(task);
+      const stat = fs.lstatSync(path.join(this.store.root, entry.path));
+      return stat.isFile() && !stat.isSymbolicLink() && stat.size > 0;
+    } catch { return false; }
+  }
+
+  // Move a downloaded episode to the path for a corrected 剧名 / 季号 / 偏移量 and refresh its library row.
+  relocateLibraryEntry(entry, updated) {
+    try {
+      const source = path.join(this.store.root, entry.path);
       const stat = fs.lstatSync(source);
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 1) return false;
-      const target = this.store.filePath({ ...task, ...updated });
+      const pseudo = {
+        type: 'download', seriesTitle: updated.seriesTitle, seriesName: updated.seriesName, season: updated.season,
+        episodeOffset: updated.episodeOffset, episodeIndex: entry.episodeIndex, episodeTotal: updated.episodeTotal,
+        episodeWidth: updated.episodeWidth,
+      };
+      const relTarget = this.store.relativeArtifactPath(pseudo);
+      const target = path.join(this.store.root, relTarget);
       let backup = null;
       if (source !== target) {
         this.store.ensureDirectory(path.relative(this.store.root, path.dirname(target)));
@@ -670,16 +692,24 @@ class Queue {
           backup = `${target}.old-${crypto.randomUUID().slice(0, 8)}`;
           fs.renameSync(target, backup);
         }
-        try {
-          fs.renameSync(source, target);
-        } catch (error) {
+        try { fs.renameSync(source, target); }
+        catch (error) {
           if (backup) { try { fs.renameSync(backup, target); } catch {} }
           throw error;
         }
         if (backup) { try { fs.rmSync(backup, { force: true }); } catch {} }
       }
       const moved = fs.lstatSync(target);
-      Object.assign(task, updated, { artifact: `${moved.dev}:${moved.ino}:${moved.size}:${moved.mtimeMs}:${moved.ctimeMs}` });
+      const meta = this.store.metaOf(pseudo);
+      Object.assign(entry, {
+        path: relTarget, seriesTitle: String(updated.seriesTitle || meta.rawSeriesName || entry.seriesTitle || ''),
+        seriesName: meta.seriesName, season: meta.season, episodeOffset: meta.episodeOffset,
+        episodeNumber: this.store.episodeNumberOf(pseudo), episodeWidth: this.store.episodeWidthOf(pseudo),
+        episodeTotal: Number(updated.episodeTotal) || entry.episodeTotal || 0,
+        size: moved.size, mtimeMs: moved.mtimeMs, updatedAt: new Date().toISOString(),
+      });
+      this.library.put(entry);
+      this.library.writeSidecar(this.store.root, entry);
       this.cleanupMovedSource(source, target);
       return true;
     } catch (error) {
@@ -691,9 +721,17 @@ class Queue {
   // Remove the now-empty old season folder and old show folder if only poster/NFO remain.
   cleanupMovedSource(source, target) {
     if (!source || !target || source === target) return;
-    try { fs.rmdirSync(path.dirname(source)); } catch {}
     try {
-      const showDir = path.dirname(path.dirname(source));
+      const seasonDir = path.dirname(source);
+      // The metadata sidecar may go with the last episode that leaves this folder.
+      try {
+        const entries = fs.readdirSync(seasonDir, { withFileTypes: true });
+        if (entries.every(entry => entry.name === '.hongguo-series.json')) {
+          try { fs.rmSync(path.join(seasonDir, '.hongguo-series.json'), { force: true }); } catch {}
+        }
+      } catch {}
+      try { fs.rmdirSync(seasonDir); } catch {}
+      const showDir = path.dirname(seasonDir);
       if (path.resolve(showDir) === path.resolve(this.store.root)) return;
       const entries = fs.readdirSync(showDir, { withFileTypes: true });
       if (entries.some(entry => entry.isDirectory() || entry.isSymbolicLink())) return;
@@ -707,20 +745,22 @@ class Queue {
   scheduleExistingArtifacts() {
     if (!this.artifacts) return;
     const byKey = new Map();
+    const consider = (seriesId, cover, seriesName, season, stamp) => {
+      const key = `${seriesId}|${seriesName}|${season}`;
+      const previous = byKey.get(key);
+      if (!previous || stamp >= previous.stamp) byKey.set(key, { stamp, seriesId: String(seriesId || ''), cover: cover || '', seriesName, season });
+    };
+    for (const entry of this.library ? this.library.all() : []) {
+      consider(entry.seriesId, entry.cover, entry.seriesName, entry.season, Date.parse(entry.updatedAt) || 0);
+    }
     for (const task of this.store.tasks) {
       if (task.type !== 'download') continue;
       const meta = this.store.metaOf(task);
-      const key = `${task.seriesId}|${meta.seriesName}|${meta.season}`;
-      const stamp = Date.parse(task.updatedAt) || Date.parse(task.createdAt) || 0;
-      const previous = byKey.get(key);
-      if (!previous || stamp >= previous.stamp) byKey.set(key, { task, meta, stamp });
+      consider(task.seriesId, task.cover, meta.seriesName, meta.season, Date.parse(task.updatedAt) || Date.parse(task.createdAt) || 0);
     }
-    for (const { task, meta } of byKey.values()) {
+    for (const item of byKey.values()) {
       try {
-        this.artifacts.schedule({
-          store: this.store, seriesId: String(task.seriesId), seriesName: meta.seriesName, season: meta.season,
-          cover: task.cover || '',
-        });
+        this.artifacts.schedule({ store: this.store, seriesId: item.seriesId, seriesName: item.seriesName, season: item.season, cover: item.cover });
       } catch (error) { console.warn(`[nfo] 补生成调度失败：${error?.message || error}`); }
     }
     if (this.artifacts.scheduleMerged) {
@@ -854,60 +894,78 @@ class Queue {
   removeTasks(taskIds, options = {}) {
     if (!Array.isArray(taskIds) || !taskIds.length) return { success: false, count: 0, fileCount: 0, freed: 0, failed: 0, error: '没有要删除的任务' };
     const deleteFiles = options?.deleteFiles === true || options?.deleteFiles === 'true';
-    let count = 0, fileCount = 0, freed = 0, failed = 0;
+    let count = 0, fileCount = 0, freed = 0, failed = 0, libraryChanged = false;
     const activeTouched = [];
     for (const id of taskIds) {
       if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) continue;
-      let task;
-      try { task = this.store.row(id); } catch { continue; }
-      if (!task) continue;
-      const active = ['queued', 'running'].includes(task.status);
-      if (active) {
-        this.store.cancelMany([id], '任务已删除');
-        this.controllers.get(id)?.abort();
-        activeTouched.push(id);
+      let task = null;
+      try { task = this.store.row(id); } catch {}
+      if (task) {
+        const active = ['queued', 'running'].includes(task.status);
+        if (active) {
+          this.store.cancelMany([id], '任务已删除');
+          this.controllers.get(id)?.abort();
+          activeTouched.push(id);
+        }
+        if (deleteFiles && !active) {
+          try {
+            const file = this.fileOf(task);
+            if (fs.existsSync(file)) {
+              const stat = fs.lstatSync(file);
+              if (stat.isFile() && !stat.isSymbolicLink()) { fs.unlinkSync(file); fileCount++; freed += stat.size; }
+            }
+          } catch { failed++; }
+        }
+        count += this.store.remove([id]);
+        continue;
       }
-      if (deleteFiles && !active) {
+      const entry = this.library ? this.library.get(id) : null;
+      if (!entry) continue;
+      if (deleteFiles) {
         try {
-          const file = this.fileOf(task);
-          if (fs.existsSync(file)) {
-            const stat = fs.lstatSync(file);
-            if (stat.isFile() && !stat.isSymbolicLink()) { fs.unlinkSync(file); fileCount++; freed += stat.size; }
-          }
-        } catch { failed++; }
+          const file = path.join(this.store.root, entry.path);
+          const stat = fs.lstatSync(file);
+          if (stat.isFile() && !stat.isSymbolicLink()) { fs.unlinkSync(file); fileCount++; freed += stat.size; }
+        } catch (error) { if (error.code !== 'ENOENT') failed++; }
+      } else {
+        // Hide the file from 已下载 without deleting it; scan() must not bring it back.
+        this.library.ignorePaths([entry.path]);
       }
-      count += this.store.remove([id]);
+      this.library.remove([id]);
+      count += 1; libraryChanged = true;
     }
     if (activeTouched.length) this.emit('download-queue-changed', {});
+    if (libraryChanged) this.emit('library-changed', {});
     return { success: failed === 0, count, fileCount, freed, failed };
   }
 
-  // Hide download records from the 下载任务 tab without touching files or the records that 已下载分集 / 合并 read.
-  // Archived tasks stay in the store (seriesList, seriesEpisodes, storageUsage still see them).
+  // "移除" on 下载任务 (unfinished queue items): drop the queue record. Library rows stay usable for 合并.
   archiveTasks(taskIds) {
     if (!Array.isArray(taskIds) || !taskIds.length) return { success: false, count: 0, error: '没有要移除的任务' };
     const ids = taskIds.filter(id => typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id));
-    const rows = [];
+    let count = 0, libraryChanged = false, queueTouched = false;
     for (const id of ids) {
-      let task;
-      try { task = this.store.row(id); } catch { continue; }
-      if (!task || task.type !== 'download') continue;
-      if (['queued', 'running'].includes(task.status)) return { success: false, count: 0, error: '该剧还有正在下载或等待的任务，请先暂停后再移除' };
-      rows.push(task);
+      let task = null;
+      try { task = this.store.row(id); } catch {}
+      if (task) {
+        if (task.type !== 'download') continue;
+        if (['queued', 'running'].includes(task.status)) return { success: false, count: 0, error: '该剧还有正在下载或等待的任务，请先暂停后再移除' };
+        count += this.store.remove([id]); queueTouched = true;
+        continue;
+      }
+      const entry = this.library ? this.library.get(id) : null;
+      if (!entry) continue;
+      this.library.ignorePaths([entry.path]);
+      this.library.remove([id]);
+      count += 1; libraryChanged = true;
     }
-    const now = new Date().toISOString();
-    let count = 0;
-    for (const task of rows) {
-      if (task.archived === true) continue;
-      Object.assign(task, { archived: true, archivedAt: now });
-      this.store.write(task);
-      count += 1;
-    }
+    if (queueTouched) this.emit('download-queue-changed', {});
+    if (libraryChanged) this.emit('library-changed', {});
     return { success: true, count };
   }
 
   // Backup (verified snapshot in data/backups) then compact the SQLite task database.
-  // Never deletes records or files; archived/completed entries keep feeding 已下载分集 and 合并.
+  // Never deletes records or files.
   maintainTasks() {
     if (this.active.size > 0 || this.liveMerge.size > 0) {
       return { success: false, error: '有任务正在下载或合并，请先暂停后再维护任务库' };
@@ -928,38 +986,73 @@ class Queue {
   }
 
   deleteTask(id, options = {}) {
-    if (!this.store.row(id)) return { success: false, count: 0, fileCount: 0, freed: 0, failed: 0, error: '任务不存在' };
+    const exists = (() => { try { return !!this.store.row(id); } catch { return false; } })() || !!(this.library && this.library.get(id));
+    if (!exists) return { success: false, count: 0, fileCount: 0, freed: 0, failed: 0, error: '任务不存在' };
     return this.removeTasks([id], options);
   }
 
   deleteSeriesFiles(seriesId, options = {}) {
     const sid = String(seriesId);
-    const rows = this.store.tasks.filter(task => String(task.seriesId) === sid);
-    if (!rows.length) return { success: true, count: 0, fileCount: 0, freed: 0, failed: 0 };
-    if (rows.some(task => ['queued', 'running'].includes(task.status))) return { success: false, count: 0, fileCount: 0, freed: 0, failed: 0, error: '该剧有任务正在下载、合并或等待，请先暂停后再清理' };
-    const result = this.removeTasks(rows.map(task => task.id), { deleteFiles: true, includeMerged: options?.includeMerged !== false });
-    return { success: result.success, count: result.count, fileCount: result.fileCount, freed: result.freed, failed: result.failed, ...(result.error ? { error: result.error } : {}) };
+    const entries = this.library ? this.library.all().filter(entry => entry.seriesId === sid) : [];
+    const queueRows = this.store.tasks.filter(task => task.type === 'download' && String(task.seriesId) === sid);
+    if (queueRows.some(task => ['queued', 'running'].includes(task.status))) {
+      return { success: false, count: 0, fileCount: 0, freed: 0, failed: 0, error: '该剧有任务正在下载、合并或等待，请先暂停后再清理' };
+    }
+    let count = 0, fileCount = 0, freed = 0, failed = 0;
+    for (const entry of entries) {
+      try {
+        const file = path.join(this.store.root, entry.path);
+        const stat = fs.lstatSync(file);
+        if (stat.isFile() && !stat.isSymbolicLink()) { fs.unlinkSync(file); fileCount++; freed += stat.size; }
+      } catch (error) { if (error.code !== 'ENOENT') failed++; }
+      this.library.remove([entry.id]); count += 1;
+    }
+    for (const task of queueRows) count += this.store.remove([task.id]);
+    if (options?.includeMerged !== false) {
+      for (const task of this.store.tasks.filter(task => task.type === 'merge' && String(task.seriesId) === sid && !['queued', 'running'].includes(task.status))) {
+        try {
+          const file = this.store.output(task);
+          const stat = fs.lstatSync(file);
+          if (stat.isFile() && !stat.isSymbolicLink()) { fs.unlinkSync(file); fileCount++; freed += stat.size; }
+        } catch {}
+        count += this.store.remove([task.id]);
+      }
+    }
+    if (count) { this.emit('library-changed', {}); this.emit('download-queue-changed', {}); }
+    return { success: failed === 0, count, fileCount, freed, failed };
   }
 
   deleteEpisodeFile(seriesId, vidIndex) {
     const sid = String(seriesId);
     const index = Number(vidIndex);
     if (!sid || !Number.isSafeInteger(index) || index < 1) return { success: false, error: '剧集信息无效', count: 0, freed: 0 };
-    const rows = this.store.tasks.filter(task => task.type === 'download' && String(task.seriesId) === sid && Number(task.episodeIndex) === index);
-    if (!rows.length) return { success: true, count: 0, freed: 0 };
-    if (rows.some(task => ['queued', 'running'].includes(task.status))) return { success: false, error: '该集正在下载或等待，暂不删除', count: 0, freed: 0 };
+    const queueRows = this.store.tasks.filter(task => task.type === 'download' && String(task.seriesId) === sid && Number(task.episodeIndex) === index);
+    if (queueRows.some(task => ['queued', 'running'].includes(task.status))) return { success: false, error: '该集正在下载或等待，暂不删除', count: 0, freed: 0 };
     if (this.store.tasks.some(task => task.type === 'merge' && String(task.seriesId) === sid && ['queued', 'running'].includes(task.status))) return { success: false, error: '该剧正在合并，暂不删除', count: 0, freed: 0 };
-    const result = this.removeTasks(rows.map(task => task.id), { deleteFiles: true });
-    return { success: result.success, count: result.count, freed: result.freed, fileCount: result.fileCount };
+    const entries = this.library ? this.library.all().filter(entry => entry.seriesId === sid && Number(entry.episodeIndex) === index) : [];
+    let count = 0, freed = 0, fileCount = 0, failed = 0;
+    for (const entry of entries) {
+      try {
+        const file = path.join(this.store.root, entry.path);
+        const stat = fs.lstatSync(file);
+        if (stat.isFile() && !stat.isSymbolicLink()) { fs.unlinkSync(file); fileCount++; freed += stat.size; }
+      } catch (error) { if (error.code !== 'ENOENT') failed++; }
+      this.library.remove([entry.id]); count += 1;
+    }
+    for (const task of queueRows) count += this.store.remove([task.id]);
+    if (count) this.emit('library-changed', {});
+    return { success: failed === 0, count, freed, fileCount };
   }
 
   deleteAllDownloaded() {
     let count = 0, freed = 0, failed = 0, skipped = 0, fileCount = 0;
-    const seriesIds = [...new Set(this.store.tasks.map(task => String(task.seriesId)))];
+    const seriesIds = new Set();
+    for (const entry of this.library ? this.library.all() : []) if (entry.seriesId) seriesIds.add(String(entry.seriesId));
+    for (const task of this.store.tasks) if (task.seriesId) seriesIds.add(String(task.seriesId));
     for (const sid of seriesIds) {
-      const rows = this.store.tasks.filter(task => String(task.seriesId) === sid);
-      if (rows.some(task => ['queued', 'running'].includes(task.status))) { skipped++; continue; }
-      const result = this.removeTasks(rows.map(task => task.id), { deleteFiles: true });
+      const queueRows = this.store.tasks.filter(task => task.type === 'download' && String(task.seriesId) === sid);
+      if (queueRows.some(task => ['queued', 'running'].includes(task.status))) { skipped++; continue; }
+      const result = this.deleteSeriesFiles(sid, { includeMerged: true });
       count += result.count; freed += result.freed; failed += result.failed; fileCount += result.fileCount;
     }
     return { success: failed === 0, count, freed, failed, skipped, fileCount, ...(skipped ? { warning: `${skipped} 部剧有任务进行中，已跳过` } : {}) };
@@ -968,18 +1061,23 @@ class Queue {
   async storageUsage() {
     const bySeries = new Map();
     let totalBytes = 0, totalFiles = 0;
-    const tasks = this.store.tasks;
-    const stats = await mapLimit(tasks, FILE_STAT_CONCURRENCY, task => this.statFileCached(task));
-    for (let i = 0; i < tasks.length; i++) {
-      const task = tasks[i], stat = stats[i];
-      const sid = String(task.seriesId);
-      let entry = bySeries.get(sid);
-      if (!entry) { entry = { series_id: sid, series_title: task.seriesTitle || '', total: 0, files: 0, bytes: 0, merged: 0, episodes: new Set() }; bySeries.set(sid, entry); }
-      if (task.type === 'download') entry.episodes.add(task.episodeIndex);
-      if (stat.exists) {
-        entry.bytes += stat.size; entry.files++; totalBytes += stat.size; totalFiles++;
-        if (task.type === 'merge') entry.merged++;
-      }
+    for (const entry of this.library ? this.library.all() : []) {
+      const sid = String(entry.seriesId || '');
+      let group = bySeries.get(sid);
+      if (!group) { group = { series_id: sid, series_title: entry.seriesTitle || '', total: 0, files: 0, bytes: 0, merged: 0, episodes: new Set() }; bySeries.set(sid, group); }
+      const size = Number(entry.size) || 0;
+      group.episodes.add(entry.episodeIndex);
+      group.bytes += size; group.files += 1; totalBytes += size; totalFiles += 1;
+    }
+    for (const task of this.store.tasks) {
+      if (task.type !== 'merge') continue;
+      const sid = String(task.seriesId || '');
+      let group = bySeries.get(sid);
+      if (!group) { group = { series_id: sid, series_title: task.seriesTitle || '', total: 0, files: 0, bytes: 0, merged: 0, episodes: new Set() }; bySeries.set(sid, group); }
+      if (task.status !== 'completed') continue;
+      let size = Number(task.outputBytes) || 0;
+      if (!size) { try { size = fs.lstatSync(this.store.output(task)).size; } catch {} }
+      group.merged += 1; group.bytes += size; group.files += 1; totalBytes += size; totalFiles += 1;
     }
     const series = [...bySeries.values()]
       .map(entry => ({ series_id: entry.series_id, series_title: entry.series_title, total: entry.episodes.size, files: entry.files, bytes: entry.bytes, merged: entry.merged }))
@@ -987,37 +1085,116 @@ class Queue {
     return { success: true, totalBytes, totalFiles, series };
   }
 
+  // Stage-2 已下载 list: groups by series + season from the folder-backed library (one row per season).
+  async libraryList() {
+    const groups = new Map();
+    for (const entry of this.library ? this.library.all() : []) {
+      const key = `${entry.seriesId || `name:${entry.seriesName}`}|${entry.season}`;
+      let group = groups.get(key);
+      if (!group) {
+        group = {
+          key, series_id: entry.seriesId || '', series_title: entry.seriesTitle || entry.seriesName || '',
+          series_name: entry.seriesName || entry.seriesTitle || '', season: Number(entry.season) || 1,
+          episode_offset: Number(entry.episodeOffset) || 0, cover: entry.cover || '',
+          episodes: [], merged: 0, bytes: 0, updatedAt: 0, mergeable: /^\d{1,30}$/.test(String(entry.seriesId || '')),
+        };
+        groups.set(key, group);
+      }
+      const seasonText = String(Number(entry.season) || 1).padStart(2, '0');
+      const width = Math.max(2, Number(entry.episodeWidth) || 2);
+      const number = Number(entry.episodeNumber) || Number(entry.episodeIndex) || 0;
+      group.episodes.push({
+        id: entry.id, vid: entry.vid || '', vid_index: Number(entry.episodeIndex) || 0, episode_number: number,
+        episode_code: number ? `S${seasonText}E${String(number).padStart(width, '0')}` : '',
+        title: shortText(entry.episodeTitle, 120), filename: path.basename(entry.path || ''), size: Number(entry.size) || 0,
+        quality: entry.quality || 'auto', merged: entry.merged === 1, merged_at: entry.mergedAt || '',
+      });
+      if (entry.merged === 1) group.merged += 1;
+      group.bytes += Number(entry.size) || 0;
+      if (!group.cover && entry.cover) group.cover = entry.cover;
+      group.updatedAt = Math.max(group.updatedAt, Date.parse(entry.updatedAt) || 0);
+    }
+    return [...groups.values()].map(group => {
+      group.episodes.sort((a, b) => a.vid_index - b.vid_index);
+      group.total = group.episodes.length;
+      group.mergedAll = group.total > 0 && group.merged >= group.total;
+      return group;
+    }).sort((a, b) => String(a.series_name).localeCompare(String(b.series_name), 'zh-CN', { numeric: true }) || a.season - b.season);
+  }
+
+  // Reconcile the library index with 分集版/ on disk (adds new files, drops missing ones, never deletes media).
+  async rescanLibrary(options = {}) {
+    if (!this.library) return { success: true, count: 0, added: 0, removed: 0, total: 0 };
+    try {
+      const result = await this.library.scan();
+      if (result.added || result.removed) this.emit('library-changed', {});
+      if (!options.silent) console.log(`[library] 扫描分集目录：新增 ${result.added} 条，移除 ${result.removed} 条，共 ${result.total} 条`);
+      return { success: true, ...result, count: result.added };
+    } catch (error) {
+      console.warn(`[library] 扫描分集目录失败：${error?.message || error}`);
+      return { success: false, error: errorText(error), count: 0, added: 0, removed: 0, total: 0 };
+    }
+  }
+
+  // Series list for the merge picker / watch-history covers: library (已下载) + unfinished queue rows.
   async seriesList(options = {}) {
     const groups = new Map();
-    for (const task of this.store.tasks) {
-      if (task.type !== 'download') continue;
-      const sid = String(task.seriesId);
-      let group = groups.get(sid);
-      if (!group) { group = { series_id: sid, series_title: task.seriesTitle || '', cover: task.cover || '', episodes: new Map(), updatedAt: 0, metaTask: task }; groups.set(sid, group); }
-      const stamp = Date.parse(task.updatedAt) || Date.parse(task.createdAt) || 0;
-      if (stamp >= group.updatedAt) { group.updatedAt = stamp; group.metaTask = task; }
-      const previous = group.episodes.get(task.episodeIndex);
-      if (!previous || stamp >= previous._stamp) {
-        const view = this.taskView(task);
-        group.episodes.set(task.episodeIndex, {
-          vid: task.vid, vid_index: task.episodeIndex, title: task.episodeTitle || '', status: view.status, taskId: task.id,
-          progress: view.progress, error: task.error || '', quality: task.quality || 'auto', _stamp: stamp, _task: task,
+    const ensure = (key, base) => {
+      let group = groups.get(key);
+      if (!group) {
+        group = {
+          key, series_id: base.seriesId || '', series_title: base.seriesTitle || base.seriesName || '',
+          series_name: base.seriesName || base.seriesTitle || '', season: Number(base.season) || 1,
+          episode_offset: Number(base.episodeOffset) || 0, cover: base.cover || '',
+          episodes: new Map(), merged: 0, updatedAt: 0,
+        };
+        groups.set(key, group);
+      }
+      if (!group.cover && base.cover) group.cover = base.cover;
+      return group;
+    };
+    for (const entry of this.library ? this.library.all() : []) {
+      const seriesName = entry.seriesName || entry.seriesTitle || '';
+      const group = ensure(`${entry.seriesId || `name:${seriesName}`}|${entry.season}`, {
+        seriesId: entry.seriesId || '', seriesTitle: entry.seriesTitle || seriesName, seriesName,
+        season: entry.season, episodeOffset: entry.episodeOffset, cover: entry.cover,
+      });
+      group.updatedAt = Math.max(group.updatedAt, Date.parse(entry.updatedAt) || 0);
+      if (entry.merged === 1) group.merged += 1;
+      const previous = group.episodes.get(entry.episodeIndex);
+      if (!previous || previous.status !== 'completed') {
+        group.episodes.set(entry.episodeIndex, {
+          id: entry.id, vid: entry.vid, vid_index: entry.episodeIndex, title: shortText(entry.episodeTitle, 120),
+          status: 'completed', taskId: entry.id, progress: 100, error: '', quality: entry.quality || 'auto',
+          merged: entry.merged === 1, size: Number(entry.size) || 0, filename: path.basename(entry.path || ''),
         });
       }
     }
-    // Stat completed episodes asynchronously with a small bounded pool so slow NAS mounts never
-    // block the event loop (the download task list must stay responsive while this runs).
-    const completedEntries = [];
-    for (const group of groups.values()) for (const ep of group.episodes.values()) if (ep.status === 'completed') completedEntries.push(ep);
-    await mapLimit(completedEntries, FILE_STAT_CONCURRENCY, async ep => { ep._fileExists = await this.fileExistsAsync(ep._task); });
+    for (const task of this.store.tasks) {
+      if (task.type !== 'download' || task.status === 'completed') continue;
+      const meta = this.store.metaOf(task);
+      const view = this.taskView(task);
+      const group = ensure(`${String(task.seriesId)}|${meta.season}`, {
+        seriesId: String(task.seriesId), seriesTitle: meta.rawSeriesName || task.seriesTitle, seriesName: meta.rawSeriesName,
+        season: meta.season, episodeOffset: meta.episodeOffset, cover: task.cover || '',
+      });
+      group.updatedAt = Math.max(group.updatedAt, Date.parse(task.updatedAt) || Date.parse(task.createdAt) || 0);
+      if (!group.episodes.has(task.episodeIndex)) {
+        group.episodes.set(task.episodeIndex, {
+          id: task.id, vid: task.vid, vid_index: task.episodeIndex, title: shortText(task.episodeTitle, 120),
+          status: view.status, taskId: task.id, progress: view.progress, error: task.error || '',
+          quality: task.quality || 'auto', merged: false, size: 0, filename: '',
+        });
+      }
+    }
     let list = [...groups.values()].map(group => {
-      const episodes = [...group.episodes.values()].sort((a, b) => a.vid_index - b.vid_index).map(({ _stamp, _task, _fileExists, ...rest }) => rest);
-      const completed = [...group.episodes.values()].filter(ep => ep.status === 'completed' && ep._fileExists === true).length;
-      const meta = this.store.metaOf(group.metaTask);
+      const episodes = [...group.episodes.values()].sort((a, b) => a.vid_index - b.vid_index);
+      const completed = episodes.filter(ep => ep.status === 'completed').length;
       return {
-        series_id: group.series_id, series_title: group.series_title, series_name: meta.rawSeriesName,
-        season: meta.season, episode_offset: meta.episodeOffset, cover: group.cover,
-        total: episodes.length, completed, episodes, updatedAt: group.updatedAt,
+        series_id: group.series_id, key: group.key, series_title: group.series_title, series_name: group.series_name,
+        season: group.season, episode_offset: group.episode_offset, cover: group.cover,
+        total: episodes.length, completed, merged: group.merged, mergedAll: completed > 0 && group.merged >= completed,
+        episodes, updatedAt: group.updatedAt,
       };
     });
     if (options?.downloadedOnly === true) list = list.filter(series => series.completed > 0);
@@ -1028,34 +1205,36 @@ class Queue {
     const sid = numericId(String(seriesId));
     let detail;
     try { detail = await this.media.series(sid); } catch (error) { throw queueError(error); }
-    const tasks = this.store.tasks.filter(task => task.type === 'download' && String(task.seriesId) === sid);
-    const byIndex = new Map();
-    for (const task of tasks) {
-      const previous = byIndex.get(task.episodeIndex);
-      if (!previous || (Date.parse(task.createdAt) || 0) >= (Date.parse(previous.createdAt) || 0)) byIndex.set(task.episodeIndex, task);
+    const byIndexEntry = new Map();
+    for (const entry of this.library ? this.library.all() : []) {
+      if (entry.seriesId !== sid) continue;
+      const previous = byIndexEntry.get(entry.episodeIndex);
+      if (!previous || (Date.parse(entry.updatedAt) || 0) >= (Date.parse(previous.updatedAt) || 0)) byIndexEntry.set(entry.episodeIndex, entry);
+    }
+    const byIndexTask = new Map();
+    for (const task of this.store.tasks) {
+      if (task.type !== 'download' || String(task.seriesId) !== sid || task.status === 'completed') continue;
+      const previous = byIndexTask.get(task.episodeIndex);
+      if (!previous || (Date.parse(task.createdAt) || 0) >= (Date.parse(previous.createdAt) || 0)) byIndexTask.set(task.episodeIndex, task);
     }
     const episodes = detail.episodes.map(episode => {
-      const task = byIndex.get(episode.vid_index);
+      const entry = byIndexEntry.get(episode.vid_index);
+      const task = byIndexTask.get(episode.vid_index);
       let status = 'missing', fileUrl = null, progress = 0, fileSize = 0, savePath = null, error = '';
-      if (task) {
+      if (entry) {
+        status = 'completed'; savePath = path.join(this.store.root, entry.path); fileSize = Number(entry.size) || 0;
+        if (this.fileUrl) { try { fileUrl = this.fileUrl(entry.id); } catch { fileUrl = null; } }
+      } else if (task) {
         error = task.error || '';
-        if (task.status === 'completed') {
-          const file = this.fileOf(task);
-          let ok = false;
-          try { const stat = fs.lstatSync(file); ok = stat.isFile() && !stat.isSymbolicLink() && stat.size > 0; fileSize = ok ? stat.size : 0; } catch {}
-          if (ok) {
-            status = 'completed'; savePath = file;
-            if (this.fileUrl) { try { fileUrl = this.fileUrl(task.id); } catch { fileUrl = null; } }
-          } else { status = 'failed'; error = '本地文件已丢失或路径冲突，请重新下载'; }
-        } else if (task.status === 'running') { status = 'downloading'; progress = task.progress || 0; }
+        if (task.status === 'running') { status = 'downloading'; progress = task.progress || 0; }
         else if (task.status === 'queued') status = 'pending';
         else if (task.status === 'failed') status = 'failed';
         else status = 'stopped';
       }
-      if (status === 'completed' && error) error = '';
+      const quality = entry ? entry.quality : task ? task.quality : '';
       return {
-        ...episode, locked: false, taskId: task ? task.id : null, error,
-        retryAt: null, actualQuality: task?.quality && task.quality !== 'auto' ? task.quality : null,
+        ...episode, locked: false, taskId: entry ? entry.id : task ? task.id : null, error,
+        retryAt: null, actualQuality: quality && quality !== 'auto' ? quality : null,
         status, progress, fileSize, fileUrl, savePath,
       };
     });
@@ -1109,6 +1288,43 @@ class Queue {
       .map(task => this.mergeView(task));
   }
 
+  mergeSources(entries) {
+    return entries.map(entry => ({ id: entry.id, path: entry.path, episodeIndex: entry.episodeIndex, episodeNumber: entry.episodeNumber, quality: entry.quality || 'auto' }));
+  }
+
+  assertMergeSources(entries, label) {
+    for (const entry of entries) {
+      let ok = false;
+      try {
+        const stat = fs.lstatSync(path.join(this.store.root, entry.path));
+        ok = stat.isFile() && !stat.isSymbolicLink() && stat.size > 0;
+      } catch {}
+      if (!ok) throw fail(`${label}第 ${entry.episodeIndex} 集文件不可用，请重新下载`, 409, 'ARTIFACT_INVALID');
+    }
+  }
+
+  async check1080(entries, label, { collect = false } = {}) {
+    const below = [];
+    for (const entry of entries) {
+      const file = path.join(this.store.root, entry.path);
+      let info;
+      try { info = await this.media.verify(file, 'auto', new AbortController().signal); } catch (error) {
+        throw fail(`${label}第 ${entry.episodeIndex} 集视频信息读取失败，无法确认是否达到 1080P；请选择快速合并或兼容合并`, 409, 'MERGE_1080_UNAVAILABLE');
+      }
+      const quality = Math.min(Number(info?.w) || 0, Number(info?.h) || 0);
+      if (!quality) throw fail(`${label}第 ${entry.episodeIndex} 集视频信息读取失败，无法确认是否达到 1080P；请选择快速合并或兼容合并`, 409, 'MERGE_1080_UNAVAILABLE');
+      if (quality < 1080) {
+        if (!collect) throw fail(`${label}第 ${entry.episodeIndex} 集实际为 ${quality}P（${info.w}×${info.h}），请选择快速合并或兼容合并`, 409, 'MERGE_1080_UNAVAILABLE');
+        below.push({ index: entry.episodeIndex, quality, w: info.w, h: info.h });
+      }
+    }
+    if (below.length) {
+      const shown = below.slice(0, 3).map(item => `第 ${item.index} 集实际为 ${item.quality}P（${item.w}×${item.h}）`).join('、');
+      const more = below.length > 3 ? `…共 ${below.length} 集未达到 1080P` : `；共 ${below.length} 集未达到 1080P`;
+      throw fail(`${label}${shown}${more}；请选择快速合并或兼容合并`, 409, 'MERGE_1080_UNAVAILABLE');
+    }
+  }
+
   async startMerge(seriesId, outputName = '', options = {}) {
     let sid;
     try { sid = numericId(String(seriesId)); } catch { throw fail('只支持红果剧集标识'); }
@@ -1116,54 +1332,29 @@ class Queue {
     try { counts = this.store.counts(); } catch { counts = {}; }
     if ((counts.mergeRunning || 0) > 0 || (counts.mergeQueued || 0) > 0) throw fail('已有合并任务正在运行，请等待完成或先取消', 409);
 
-    const downloads = this.store.tasks.filter(task => task.type === 'download' && String(task.seriesId) === sid && task.status === 'completed');
-    if (!downloads.length) throw fail('该剧还没有已下载完成的分集');
+    const entries = this.library ? this.library.all().filter(entry => entry.seriesId === sid) : [];
+    if (!entries.length) throw fail('该剧还没有已下载完成的分集');
     const byIndex = new Map();
-    for (const task of downloads.sort((a, b) => (Date.parse(a.updatedAt) || 0) - (Date.parse(b.updatedAt) || 0))) byIndex.set(task.episodeIndex, task);
+    for (const entry of entries.sort((a, b) => (Date.parse(a.updatedAt) || 0) - (Date.parse(b.updatedAt) || 0))) byIndex.set(entry.episodeIndex, entry);
     const ordered = [...byIndex.values()].sort((a, b) => a.episodeIndex - b.episodeIndex);
-    for (const task of ordered) {
-      try { this.store.artifact(task); } catch (error) {
-        if (error.code === 'MOUNT_CHANGED') throw error;
-        if (error.code === 'ARTIFACT_INVALID') throw fail(`第 ${task.episodeIndex} 集文件不可用，请重新下载`, 409, 'ARTIFACT_INVALID');
-        throw error;
-      }
-    }
+    this.assertMergeSources(ordered, '');
+    if (options?.require1080 === true) await this.check1080(ordered, '', { collect: true });
 
-    if (options?.require1080 === true) {
-      const below = [];
-      for (const task of ordered) {
-        let info;
-        try { info = await this.media.verify(this.fileOf(task), 'auto', new AbortController().signal); } catch (error) {
-          throw fail(`第 ${task.episodeIndex} 集视频信息读取失败，无法确认是否达到 1080P；请选择快速合并或兼容合并`, 409, 'MERGE_1080_UNAVAILABLE');
-        }
-        const quality = Math.min(Number(info?.w) || 0, Number(info?.h) || 0);
-        if (!quality) throw fail(`第 ${task.episodeIndex} 集视频信息读取失败，无法确认是否达到 1080P；请选择快速合并或兼容合并`, 409, 'MERGE_1080_UNAVAILABLE');
-        if (quality < 1080) below.push({ index: task.episodeIndex, quality, w: info.w, h: info.h });
-      }
-      if (below.length) {
-        const shown = below.slice(0, 3).map(item => `第 ${item.index} 集实际为 ${item.quality}P（${item.w}×${item.h}）`).join('、');
-        const more = below.length > 3 ? `…共 ${below.length} 集未达到 1080P` : `；共 ${below.length} 集未达到 1080P`;
-        throw fail(`${shown}${more}；请选择快速合并或兼容合并`, 409, 'MERGE_1080_UNAVAILABLE');
-      }
-    }
-
-    let totalBytes = 0;
-    for (const task of ordered) { try { totalBytes += fs.lstatSync(this.fileOf(task)).size; } catch {} }
-    const seriesTitle = ordered[0].seriesTitle || '未命名短剧';
+    const totalBytes = ordered.reduce((sum, entry) => sum + (Number(entry.size) || 0), 0);
+    const first = ordered[0];
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    const meta = this.store.metaOf(ordered[0]);
     const task = {
-      id, type: 'merge', seriesId: sid, seriesTitle,
-      seriesName: meta.rawSeriesName, season: meta.season, episodeOffset: meta.episodeOffset,
-      taskIds: ordered.map(item => item.id), total: ordered.length, totalBytes,
+      id, type: 'merge', seriesId: sid, seriesTitle: first.seriesTitle || '未命名短剧',
+      seriesName: first.seriesName, season: first.season, episodeOffset: first.episodeOffset,
+      taskIds: ordered.map(item => item.id), sources: this.mergeSources(ordered), total: ordered.length, totalBytes,
       deleteSourcesAfterMerge: options?.deleteSources === true, compatible: options?.compatible === true,
       status: 'queued', progress: 0, error: '', stage: 'checking', stageText: '等待合并',
       startTime: Date.now(), createdAt: now, updatedAt: now,
     };
     task.output = this.store.relativeArtifactPath(task);
     task.outputName = path.basename(task.output);
-    this.store.add([task]);
+    this.store.add([task], { pendingLimit: this.queueLimit() });
     this.emit('merge-task-added', this.mergeView(task));
     this.emit('download-queue-changed', {});
     if (this.autoStart) setImmediate(() => this.drain());
@@ -1177,50 +1368,35 @@ class Queue {
     if (items.length > 50) throw fail('一次最多提交 50 部剧合并');
     const seen = new Set();
     const prepared = [];
+    const allEntries = this.library ? this.library.all() : [];
     for (const raw of items) {
       const requestedIds = Array.isArray(raw?.taskIds) ? raw.taskIds.map(String) : null;
       let sid;
       try { sid = numericId(String(typeof raw === 'string' ? raw : raw?.seriesId)); } catch { throw fail('只支持红果剧集标识'); }
       if (seen.has(sid)) throw fail('同一部剧不能重复加入合并队列');
       seen.add(sid);
-      const all = this.store.tasks.filter(task => task.type === 'download' && String(task.seriesId) === sid);
-      const downloads = all.filter(task => task.status === 'completed' && (!requestedIds || requestedIds.includes(task.id)));
-      if (!downloads.length) throw fail(`《${all[0]?.seriesTitle || sid}》没有已下载完成的分集可合并`);
+      const seriesEntries = allEntries.filter(entry => entry.seriesId === sid);
+      const entries = requestedIds ? seriesEntries.filter(entry => requestedIds.includes(entry.id)) : seriesEntries;
+      if (!entries.length) throw fail(`《${seriesEntries[0]?.seriesTitle || seriesEntries[0]?.seriesName || raw?.seriesTitle || sid}》没有已下载完成的分集可合并`);
+      const label = `《${entries[0].seriesTitle || entries[0].seriesName || sid}》`;
       const byIndex = new Map();
-      for (const task of downloads.sort((a, b) => (Date.parse(a.updatedAt) || 0) - (Date.parse(b.updatedAt) || 0))) {
-        if (!byIndex.has(task.episodeIndex) || requestedIds) byIndex.set(task.episodeIndex, task);
+      for (const entry of entries.sort((a, b) => (Date.parse(a.updatedAt) || 0) - (Date.parse(b.updatedAt) || 0))) {
+        if (!byIndex.has(entry.episodeIndex) || requestedIds) byIndex.set(entry.episodeIndex, entry);
       }
       const ordered = [...byIndex.values()].sort((a, b) => a.episodeIndex - b.episodeIndex);
-      for (const task of ordered) {
-        try { this.store.artifact(task); } catch (error) {
-          if (error.code === 'MOUNT_CHANGED') throw error;
-          if (error.code === 'ARTIFACT_INVALID') throw fail(`《${task.seriesTitle || sid}》第 ${task.episodeIndex} 集文件不可用，请重新下载`, 409, 'ARTIFACT_INVALID');
-          throw error;
-        }
-      }
-      if (options?.require1080 === true) {
-        for (const task of ordered) {
-          let info;
-          try { info = await this.media.verify(this.fileOf(task), 'auto', new AbortController().signal); } catch (error) {
-            throw fail(`《${task.seriesTitle || sid}》第 ${task.episodeIndex} 集视频信息读取失败，无法确认是否达到 1080P；请选择快速合并或兼容合并`, 409, 'MERGE_1080_UNAVAILABLE');
-          }
-          const quality = Math.min(Number(info?.w) || 0, Number(info?.h) || 0);
-          if (!quality) throw fail(`《${task.seriesTitle || sid}》第 ${task.episodeIndex} 集视频信息读取失败，无法确认是否达到 1080P；请选择快速合并或兼容合并`, 409, 'MERGE_1080_UNAVAILABLE');
-          if (quality < 1080) throw fail(`《${task.seriesTitle || sid}》第 ${task.episodeIndex} 集实际为 ${quality}P（${info.w}×${info.h}），请选择快速合并或兼容合并`, 409, 'MERGE_1080_UNAVAILABLE');
-        }
-      }
-      prepared.push({ sid, ordered, seriesTitle: ordered[0].seriesTitle || all[0]?.seriesTitle || '未命名短剧' });
+      this.assertMergeSources(ordered, label);
+      if (options?.require1080 === true) await this.check1080(ordered, label);
+      prepared.push({ sid, ordered, seriesTitle: ordered[0].seriesTitle || seriesEntries[0]?.seriesTitle || '未命名短剧' });
     }
 
     const now = new Date().toISOString();
     const tasks = prepared.map(({ sid, ordered, seriesTitle }) => {
       const id = crypto.randomUUID();
-      const totalBytes = ordered.reduce((sum, task) => { try { return sum + fs.lstatSync(this.fileOf(task)).size; } catch { return sum; } }, 0);
-      const meta = this.store.metaOf(ordered[0]);
+      const first = ordered[0];
+      const totalBytes = ordered.reduce((sum, entry) => sum + (Number(entry.size) || 0), 0);
       const mergeTask = {
-        id, type: 'merge', seriesId: sid, seriesTitle,
-        seriesName: meta.rawSeriesName, season: meta.season, episodeOffset: meta.episodeOffset,
-        taskIds: ordered.map(item => item.id), total: ordered.length, totalBytes,
+        id, type: 'merge', seriesId: sid, seriesTitle, seriesName: first.seriesName, season: first.season, episodeOffset: first.episodeOffset,
+        taskIds: ordered.map(item => item.id), sources: this.mergeSources(ordered), total: ordered.length, totalBytes,
         deleteSourcesAfterMerge: options?.deleteSources === true, compatible: options?.compatible === true,
         status: 'queued', progress: 0, error: '', stage: 'checking', stageText: '等待合并',
         startTime: Date.now(), createdAt: now, updatedAt: now,
@@ -1229,7 +1405,7 @@ class Queue {
       mergeTask.outputName = path.basename(mergeTask.output);
       return mergeTask;
     });
-    this.store.add(tasks);
+    this.store.add(tasks, { pendingLimit: this.queueLimit() });
     for (const task of tasks) this.emit('merge-task-added', this.mergeView(task));
     this.emit('download-queue-changed', {});
     if (this.autoStart) setImmediate(() => this.drain());
@@ -1247,29 +1423,28 @@ class Queue {
   async finalizeMerge(task) {
     const live = this.liveMerge.get(task.id) || {};
     const meta = this.store.metaOf(task);
+    const sources = this.library ? this.library.sourcesForMerge(task, this.store) : (task.sources || []);
+    const entries = this.library ? this.library.all() : [];
     // Checked before optional source cleanup so deleted downloads cannot hide the first season.
-    const hasSeason1 = this.store.tasks.some(item => item.type === 'download'
-      && String(item.seriesId) === String(task.seriesId) && this.store.metaOf(item).seriesName === meta.seriesName && this.store.metaOf(item).season === 1);
+    const hasSeason1 = entries.some(entry => entry.seriesName === meta.seriesName && Number(entry.season) === 1);
     let outputBytes = 0;
     try { outputBytes = fs.statSync(this.store.output(task)).size; } catch {}
     const changes = {
       progress: 100, outputBytes, totalDuration: Number(live.totalDuration) || 0,
       output: this.relativeFile(task), outputName: task.outputName || path.basename(this.fileOf(task)),
-      stage: 'completed', stageText: '合并完成', method: live.method || '', done: task.total || (task.taskIds || []).length,
-      checked: task.total || (task.taskIds || []).length, elapsedSeconds: Number(live.elapsedSeconds) || 0,
+      stage: 'completed', stageText: '合并完成', method: live.method || '', done: task.total || sources.length,
+      checked: task.total || sources.length, elapsedSeconds: Number(live.elapsedSeconds) || 0,
       endTime: Date.now(), verified: '合并输出时长与轨道校验通过',
     };
     if (task.deleteSourcesAfterMerge === true) {
       let cleanedCount = 0, cleanedBytes = 0;
       const warnings = [];
-      for (const id of task.taskIds || []) {
+      for (const source of sources) {
         try {
-          const source = this.store.row(id);
-          if (!source || source.type !== 'download' || source.status !== 'completed') continue;
-          const file = this.fileOf(source);
+          const file = path.join(this.store.root, source.path);
           let size = 0;
           try { const stat = fs.lstatSync(file); if (stat.isFile() && !stat.isSymbolicLink()) { size = stat.size; fs.unlinkSync(file); } } catch {}
-          this.store.remove([id]);
+          if (this.library) this.library.remove([source.id]);
           cleanedCount++; cleanedBytes += size;
         } catch (error) { warnings.push(errorText(error)); }
       }
@@ -1277,6 +1452,11 @@ class Queue {
       changes.cleanupWarning = warnings.length ? [...new Set(warnings)].join('；') : '';
     }
     if (!this.store.heartbeat(task, this.owner, changes, this.leaseMs)) throw new Error('任务执行权已失效');
+    // Stage 3: archive the merged episodes in the library (hidden by default in 已下载, toggle to view).
+    if (this.library) {
+      this.library.markMerged(sources.map(source => source.id), task.id, new Date().toISOString());
+      this.emit('library-changed', {});
+    }
     if (this.artifacts?.scheduleMerged) {
       const scheduleMergedNow = () => {
         try {

@@ -246,6 +246,8 @@ function createHandlers({ settings, search, media, dataRoot, downloadRoot, versi
         }
     };
     handlers['get-download-tasks'] = async () => (queue ? queue.listTasks() : []);
+    // Stage 2: 已下载 library (folder-backed index, grouped by series + season).
+    handlers['get-library'] = async () => (queue ? queue.libraryList() : []);
     handlers['get-queue-status'] = async () => (queue ? queue.queueStatus() : { active: 0, queued: 0, maxConcurrent: 1, postProcessing: 0, maxConcurrentTranscode: 1, cooldownUntil: 0 });
     handlers['stop-download'] = async taskId => (queue ? queue.stop(taskId) : { success: false, error: '下载队列未启用' });
     handlers['retry-task'] = async taskId => (queue ? queue.retry(taskId) : { success: false, error: '下载队列未启用', count: 0 });
@@ -385,7 +387,7 @@ function createHandlers({ settings, search, media, dataRoot, downloadRoot, versi
     handlers['forget-series'] = async () => ({ success: true });
     handlers['forget-all-series'] = async () => ({ success: true, count: 0 });
     handlers['purge-empty-series'] = async () => ({ success: true, count: 0 });
-    handlers['rescan-downloads'] = async () => ({ success: true, count: 0 });
+    handlers['rescan-downloads'] = async () => (queue ? queue.rescanLibrary() : { success: true, count: 0, added: 0, removed: 0, total: 0 });
 
     // ---- desktop-only shell actions ----
     handlers['open-folder'] = async () => ({ success: false, error: 'Web 版无法打开本机文件夹，请到下载目录查看' });
@@ -464,6 +466,11 @@ function createHandlers({ settings, search, media, dataRoot, downloadRoot, versi
         if (queue?.store?.tasks) {
             for (const task of queue.store.tasks) {
                 if (task?.seriesId && task?.seriesTitle) titles.set(String(task.seriesId), task.seriesTitle);
+            }
+        }
+        if (queue?.library) {
+            for (const entry of queue.library.all()) {
+                if (entry.seriesId && (entry.seriesTitle || entry.seriesName)) titles.set(String(entry.seriesId), entry.seriesTitle || entry.seriesName);
             }
         }
         return titles;

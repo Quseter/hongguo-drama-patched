@@ -108,6 +108,7 @@ function SettingsPage({ active = true, preview = false, appInfo = null, wakeRegi
     download_allow_lower_quality: true,
     fast_conversion: false,
     max_concurrent_transcode: 1,
+    max_queue_tasks: 10000,
     picture_in_picture_mode: 'custom',
     lights_off_mode: false,
     pure_watch_mode: false,
@@ -402,7 +403,7 @@ function SettingsPage({ active = true, preview = false, appInfo = null, wakeRegi
     setSaveError('');
     try {
       // Submit only edited fields; the main process merges newer playback options.
-      const editable = ['root', 'name_format', 'download_quality', 'download_codec', 'download_encoder', 'download_metadata', 'cache_next_episode', 'compat_mode', 'background_compat_transcode', 'lights_off_mode', 'auto_delete_watched', 'show_danmaku_controls', 'max_concurrent', 'max_concurrent_transcode', 'proxy_enabled', 'proxy_mode', 'proxy_host', 'proxy_port', 'proxy_username', 'proxy_password', 'watch_updates_enabled', 'watch_sequels_enabled', 'watch_notifications_enabled', 'search_app_enabled', 'app_updates_enabled'];
+      const editable = ['root', 'name_format', 'download_quality', 'download_codec', 'download_encoder', 'download_metadata', 'cache_next_episode', 'compat_mode', 'background_compat_transcode', 'lights_off_mode', 'auto_delete_watched', 'show_danmaku_controls', 'max_concurrent', 'max_concurrent_transcode', 'max_queue_tasks', 'proxy_enabled', 'proxy_mode', 'proxy_host', 'proxy_port', 'proxy_username', 'proxy_password', 'watch_updates_enabled', 'watch_sequels_enabled', 'watch_notifications_enabled', 'search_app_enabled', 'app_updates_enabled'];
       const submitted = {};
       for (const key of editable) {
         if (!Object.hasOwn(next, key)) continue;
@@ -860,6 +861,22 @@ function SettingsPage({ active = true, preview = false, appInfo = null, wakeRegi
           <p className="settings-hint">{t("同时编码 ")}<b>{settings.max_concurrent_transcode || 1}</b>{t(" 个视频（保存后立即生效）。多核 CPU 可适当调高以加快下载编码统一速度，建议 1~4。")}</p>
         </div>
 
+
+        <div className="settings-group">
+          <label className="settings-label" htmlFor="max-queue-tasks">{t("未完成任务上限")}</label>
+          <input
+            id="max-queue-tasks"
+            className="input-field"
+            type="number"
+            min={100}
+            max={50000}
+            step={100}
+            aria-label={t("未完成任务上限")}
+            value={settings.max_queue_tasks || 10000}
+            onChange={(e) => update('max_queue_tasks', Math.max(100, Math.min(50000, parseInt(e.target.value, 10) || 10000)))}
+          />
+          <p className="settings-hint">{t("排队 / 下载中 / 失败 / 已停止的任务合计上限（默认 10000，可设 100~50000）。已下载分集不占名额；超出后新下载会提示先清理未完成任务。")}</p>
+        </div>
 
         <div className="settings-group">
           <span className="settings-label">{t("追剧提醒")}</span>

@@ -2113,75 +2113,106 @@ async function mount(file, api, props = {}, storage = null) {
     } finally { ui2.unmount(); }
   });
 
-  await test('download manager groups tasks by series and expands episodes on demand', async () => {
+  await test('download manager groups queue tasks by series and shows the library separately', async () => {
     const makeTask = (id, seriesId, seriesTitle, index, status, extra = {}) => ({
       id, type: 'hongguo', title: `《${seriesTitle}》第1季 S01E00${index}`, filename: `${id}.mp4`, status,
-      progress: status === 'downloading' ? 40 : status === 'completed' ? 100 : 0,
-      receivedBytes: 0, totalBytes: 0, startTime: index,
+      progress: status === 'downloading' ? 40 : 0, receivedBytes: 0, totalBytes: 0, startTime: index,
       hongguoInfo: { vid: `v${id}`, series_id: seriesId, series_title: seriesTitle, series_name: seriesTitle, season: 1, vid_index: index, ep_title: `第${index}集标题` },
       videoInfo: { cover: '' }, ...extra,
     });
     const tasks = [
-      makeTask('a1', 'A', '剧甲', 1, 'completed'), makeTask('a2', 'A', '剧甲', 2, 'completed'), makeTask('a3', 'A', '剧甲', 3, 'completed'),
       makeTask('b1', 'B', '剧乙', 1, 'downloading'), makeTask('b2', 'B', '剧乙', 2, 'failed', { error: '超时' }),
+      makeTask('c1', 'C', '剧丙', 1, 'pending'),
     ];
-    const ui = await mount('DownloadManager', { getDownloadTasks: async () => tasks, getMergeTasks: async () => [], getSeriesList: async () => [] });
+    const library = [{
+      key: 'A|1', series_id: 'A', series_title: '剧甲', series_name: '剧甲', season: 1, cover: '', total: 3, merged: 0, mergedAll: false, bytes: 3072,
+      episodes: [
+        { id: 'a1', vid: 'va1', vid_index: 1, episode_number: 1, episode_code: 'S01E01', title: '第1集标题', filename: '剧甲S01E01.mp4', size: 1024, quality: 'auto', merged: false },
+        { id: 'a2', vid: 'va2', vid_index: 2, episode_number: 2, episode_code: 'S01E02', title: '第2集标题', filename: '剧甲S01E02.mp4', size: 1024, quality: 'auto', merged: false },
+        { id: 'a3', vid: 'va3', vid_index: 3, episode_number: 3, episode_code: 'S01E03', title: '第3集标题', filename: '剧甲S01E03.mp4', size: 1024, quality: 'auto', merged: false },
+      ],
+    }];
+    const ui = await mount('DownloadManager', {
+      getDownloadTasks: async () => tasks, getLibrary: async () => library, getMergeTasks: async () => [], getSeriesList: async () => [],
+    });
     try {
       await ui.flush();
       const groupRows = () => ui.nodes().filter(n => typeof n.props.className === 'string' && n.props.className.includes('dm-group-row'));
       const episodeRows = () => ui.nodes().filter(n => typeof n.props.className === 'string' && n.props.className.includes('dm-episode'));
-      assert.ok(ui.text().includes('共 2 部'), 'summary counts series instead of episodes');
-      assert.ok(ui.text().includes('已下载 3 / 3 集'), 'group row shows downloaded / total episodes');
-      assert.equal(groupRows().length, 2, 'one row per series');
+      assert.ok(ui.text().includes('共 2 部'), 'download tasks tab counts unfinished series');
+      assert.ok(ui.text().includes('队列中 2 集'), 'group row shows the queued episode count');
+      assert.equal(groupRows().length, 2, 'one row per series in 下载任务');
       assert.equal(episodeRows().length, 0, 'episodes stay collapsed until expanded');
+      assert.ok(ui.text().includes('已下载 3'), 'header stats show the library episode count');
 
-      const rowA = groupRows().find(row => JSON.stringify(row).includes('剧甲'));
-      rowA.props.onClick();
-      ui.render();
-      assert.equal(episodeRows().length, 3, 'expanding a series reveals its episodes');
+      const rowB = groupRows().find(row => JSON.stringify(row).includes('剧乙'));
+      rowB.props.onClick(); ui.render();
+      assert.equal(episodeRows().length, 2, 'expanding a series reveals its queue episodes');
 
-      const checkbox = groupRows().find(row => JSON.stringify(row).includes('剧甲'))
-        .children.find(child => child && child.type === 'input');
-      checkbox.props.onChange();
-      ui.render();
-      assert.ok(ui.text().includes('已选 3 集'), 'group checkbox selects every episode in the series');
+      ui.button('已下载分集').props.onClick(); ui.render();
+      const libGroups = () => ui.nodes().filter(n => typeof n.props.className === 'string' && n.props.className.includes('dm-group-row'));
+      assert.equal(libGroups().length, 1, '已下载 lists completed seasons as one row per season');
+      assert.ok(JSON.stringify(libGroups()[0]).includes('剧甲 第01季'));
+      assert.ok(ui.text().includes('共 3 集'));
+      libGroups()[0].props.onClick(); ui.render();
+      assert.equal(ui.nodes().filter(n => typeof n.props.className === 'string' && n.props.className.includes('dm-episode')).length, 3, 'expanding a downloaded season reveals its episodes');
     } finally { ui.unmount(); }
   });
 
-  await test('download manager removes task records without touching downloaded episodes or files', async () => {
-    const makeTask = (id, seriesId, seriesTitle, index) => ({
-      id, type: 'hongguo', title: `《${seriesTitle}》第1季 S01E00${index}`, filename: `${id}.mp4`, status: 'completed', progress: 100,
-      receivedBytes: 0, totalBytes: 0, startTime: index,
+  await test('download manager removes queue items and hides or deletes library episodes by choice', async () => {
+    const makeQueue = (id, seriesId, seriesTitle, index) => ({
+      id, type: 'hongguo', title: `《${seriesTitle}》第1季 S01E00${index}`, filename: `${id}.mp4`, status: 'failed', progress: 0,
+      receivedBytes: 0, totalBytes: 0, startTime: index, error: '超时',
       hongguoInfo: { vid: `v${id}`, series_id: seriesId, series_title: seriesTitle, series_name: seriesTitle, season: 1, vid_index: index },
       videoInfo: { cover: '' },
     });
-    const archivedCalls = [], deleteCalls = [];
-    let current = [makeTask('a1', 'A', '剧甲', 1), makeTask('a2', 'A', '剧甲', 2), { ...makeTask('b1', 'B', '剧乙', 1), archived: true }];
+    let current = [makeQueue('b1', 'B', '剧乙', 1), makeQueue('b2', 'B', '剧乙', 2)];
+    let library = [{
+      key: 'A|1', series_id: 'A', series_title: '剧甲', series_name: '剧甲', season: 1, cover: '', total: 2, merged: 1, mergedAll: false, bytes: 2048,
+      episodes: [
+        { id: 'a1', vid: 'va1', vid_index: 1, episode_number: 1, episode_code: 'S01E01', title: '', filename: '剧甲S01E01.mp4', size: 1024, quality: 'auto', merged: false },
+        { id: 'a2', vid: 'va2', vid_index: 2, episode_number: 2, episode_code: 'S01E02', title: '', filename: '剧甲S01E02.mp4', size: 1024, quality: 'auto', merged: true },
+      ],
+    }];
+    const deleteCalls = [];
     const ui = await mount('DownloadManager', {
       getDownloadTasks: async () => current,
+      getLibrary: async () => library,
       getMergeTasks: async () => [],
       getSeriesList: async () => [],
-      archiveTasks: async (ids) => {
-        archivedCalls.push(ids);
-        current = current.map(task => ids.includes(task.id) ? { ...task, archived: true } : task);
-        return { success: true, count: ids.length };
+      deleteTasksWithFiles: async (ids, deleteFiles) => {
+        deleteCalls.push({ ids, deleteFiles });
+        current = current.filter(t => !ids.includes(t.id));
+        library = library.map(g => ({ ...g, episodes: g.episodes.filter(ep => !ids.includes(ep.id)) }));
+        return { success: true, count: ids.length, fileCount: deleteFiles ? 1 : 0, freed: 0 };
       },
-      deleteTasksWithFiles: async (ids) => { deleteCalls.push(ids); return { success: true, count: ids.length, freed: 0 }; },
     });
     try {
       await ui.flush();
-      assert.ok(ui.text().includes('共 1 部'), 'tasks tab lists only non-archived series');
-      assert.equal(ui.text().includes('剧乙'), false, 'archived series is hidden from the tasks tab');
-      ui.button('已下载分集').props.onClick();
-      ui.render();
-      assert.ok(ui.text().includes('剧乙'), 'archived series stays visible in downloaded episodes');
-      ui.button('下载任务').props.onClick();
-      ui.render();
       ui.find(n => n.type === 'button' && typeof n.props.className === 'string' && n.props.className.includes('dm-group-remove')).props.onClick();
       await ui.flush();
-      assert.deepEqual([...archivedCalls[0]].sort(), ['a1', 'a2'], 'group remove archives task records');
-      assert.equal(deleteCalls.length, 0, 'group remove must not delete files or remove records');
-      assert.ok(ui.text().includes('已下载分集、本地文件与合并仍可使用'), 'toast explains downloads and merge are kept');
+      assert.deepEqual(JSON.parse(JSON.stringify(deleteCalls[0])), { ids: ['b1', 'b2'], deleteFiles: false }, 'removing from 下载任务 only drops the queue records');
+      assert.ok(ui.text().includes('暂无下载任务'));
+
+      ui.button('已下载分集').props.onClick(); ui.render();
+      assert.ok(ui.text().includes('共 2 集'));
+      assert.ok(ui.text().includes('显示已合并（1 集）'), 'merged episodes are hidden by default and counted');
+      const toggle = ui.find(n => n.type === 'label' && typeof n.props.className === 'string' && n.props.className.includes('dm-merged-toggle'));
+      toggle.children.find(child => child && child.type === 'input').props.onChange({ target: { checked: true } });
+      ui.render();
+      const libRow = ui.nodes().find(n => typeof n.props.className === 'string' && n.props.className.includes('dm-group-row'));
+      libRow.props.onClick(); ui.render();
+      const episodeRows = () => ui.nodes().filter(n => typeof n.props.className === 'string' && n.props.className.includes('dm-episode'));
+      assert.equal(episodeRows().length, 2, 'toggling shows archived merged episodes');
+      assert.equal(JSON.stringify(episodeRows()[1]).includes('已合并'), true, 'merged episode keeps its tag');
+
+      const actions = episodeRows()[0].children.find(child => child && child.type === 'div' && typeof child.props.className === 'string' && child.props.className.includes('dm-task-actions'));
+      const delButton = actions.children.find(child => child && child.type === 'button' && typeof child.props.className === 'string' && child.props.className.includes('icon-btn-danger'));
+      delButton.props.onClick();
+      ui.render();
+      ui.button('仅删除记录').props.onClick();
+      await ui.flush();
+      assert.deepEqual(JSON.parse(JSON.stringify(deleteCalls[1])), { ids: ['a1'], deleteFiles: false }, 'deleting an episode asks and keeps the file by default');
     } finally { ui.unmount(); }
   });
 
@@ -2193,7 +2224,6 @@ async function mount(file, api, props = {}, storage = null) {
       videoInfo: { cover: '' }, ...extra,
     });
     const tasks = [
-      makeTask('a1', 'A', '剧甲', 1), makeTask('a2', 'A', '剧甲', 2),
       makeTask('b1', 'B', '剧乙', 1, { status: 'downloading', progress: 40 }),
       makeTask('c1', 'C', '剧丙', 1, { status: 'pending', progress: 0 }),
       makeTask('c2', 'C', '剧丙', 2, { status: 'pending', progress: 0 }),
@@ -2205,13 +2235,14 @@ async function mount(file, api, props = {}, storage = null) {
     ];
     const ui = await mount('DownloadManager', {
       getDownloadTasks: async () => tasks,
+      getLibrary: async () => [],
       getSeriesList: async () => series,
       getMergeTasks: async () => [],
     });
     try {
       await ui.flush();
-      // The tasks tab itself lists finished, downloading and queued series as the same kind of group row.
-      assert.ok(ui.text().includes('共 3 部'), 'downloading and queued series show in the tasks tab');
+      // 下载任务 now lists unfinished (downloading/queued) series only.
+      assert.ok(ui.text().includes('共 2 部'), 'downloading and queued series show in the tasks tab');
       ui.button('合并整部剧（多选）').props.onClick();
       await ui.flush();
       const dialog = () => ui.nodes().find(n => typeof n.props.className === 'string' && n.props.className.includes('dm-merge-dialog'));
@@ -2238,13 +2269,7 @@ async function mount(file, api, props = {}, storage = null) {
   });
 
   await test('merge dialog marks series that were already merged', async () => {
-    const makeTask = (id, seriesId, seriesTitle, index) => ({
-      id, type: 'hongguo', title: `${seriesTitle} S01E00${index}`, filename: `${id}.mp4`, status: 'completed', progress: 100,
-      receivedBytes: 0, totalBytes: 0, startTime: index,
-      hongguoInfo: { vid: `v${id}`, series_id: seriesId, series_title: seriesTitle, series_name: seriesTitle, season: 1, vid_index: index },
-      videoInfo: { cover: '' },
-    });
-    const tasks = [makeTask('a1', 'A', '剧甲', 1), makeTask('a2', 'A', '剧甲', 2), makeTask('b1', 'B', '剧乙', 1)];
+    const tasks = [];
     const series = [
       { series_id: 'A', series_title: '剧甲', series_name: '剧甲', season: 1, completed: 2, total: 2, episodes: [] },
       { series_id: 'B', series_title: '剧乙', series_name: '剧乙', season: 1, completed: 1, total: 1, episodes: [] },
@@ -2255,6 +2280,7 @@ async function mount(file, api, props = {}, storage = null) {
     ];
     const ui = await mount('DownloadManager', {
       getDownloadTasks: async () => tasks,
+      getLibrary: async () => [],
       getSeriesList: async () => series,
       getMergeTasks: async () => merges,
     });
@@ -2282,48 +2308,49 @@ async function mount(file, api, props = {}, storage = null) {
   });
 
   await test('downloaded episodes tab filters by series, season and episode number', async () => {
-    const makeTask = (id, seriesId, seriesTitle, seriesName, season, index) => ({
-      id, type: 'hongguo', title: `《${seriesTitle}》第${season}季 第${String(index).padStart(2, '0')}集`, filename: `${seriesName}S${String(season).padStart(2, '0')}E${String(index).padStart(2, '0')}.mp4`,
-      status: 'completed', progress: 100, receivedBytes: 0, totalBytes: 1024, startTime: index,
-      hongguoInfo: { vid: `v${id}`, series_id: seriesId, series_title: seriesTitle, series_name: seriesName, season, vid_index: index },
-      videoInfo: { cover: '' },
-    });
-    const tasks = [
-      makeTask('f1', 'A', '从欺骗神明开始第五季', '从欺骗神明开始', 5, 5),
-      makeTask('f2', 'A', '从欺骗神明开始第五季', '从欺骗神明开始', 5, 12),
-      makeTask('f3', 'B', '全球杀机：我在宿舍杀穿诡异第五季', '全球杀机：我在宿舍杀穿诡异', 5, 3),
+    const library = [
+      { key: 'A|5', series_id: 'A', series_title: '从欺骗神明开始第五季', series_name: '从欺骗神明开始', season: 5, cover: '', total: 2, merged: 0, mergedAll: false, bytes: 2048, episodes: [
+        { id: 'f1', vid: 'vf1', vid_index: 5, episode_number: 5, episode_code: 'S05E05', title: '', filename: '从欺骗神明开始S05E05.mp4', size: 1024, quality: 'auto', merged: false },
+        { id: 'f2', vid: 'vf2', vid_index: 12, episode_number: 12, episode_code: 'S05E12', title: '', filename: '从欺骗神明开始S05E12.mp4', size: 1024, quality: 'auto', merged: false },
+      ] },
+      { key: 'B|5', series_id: 'B', series_title: '全球杀机：我在宿舍杀穿诡异第五季', series_name: '全球杀机：我在宿舍杀穿诡异', season: 5, cover: '', total: 1, merged: 0, mergedAll: false, bytes: 1024, episodes: [
+        { id: 'f3', vid: 'vf3', vid_index: 3, episode_number: 3, episode_code: 'S05E03', title: '', filename: '全球杀机：我在宿舍杀穿诡异S05E03.mp4', size: 1024, quality: 'auto', merged: false },
+      ] },
     ];
     const ui = await mount('DownloadManager', {
-      getDownloadTasks: async () => tasks,
-      getSeriesList: async () => [],
+      getDownloadTasks: async () => [],
+      getLibrary: async () => library,
       getMergeTasks: async () => [],
+      getSeriesList: async () => [],
     });
     try {
       await ui.flush();
       ui.button('已下载分集').props.onClick();
       ui.render();
-      const rows = () => ui.nodes().filter(n => typeof n.props.className === 'string' && n.props.className.includes('dm-file-row'));
-      const textOf = n => typeof n === 'string' || typeof n === 'number' ? String(n) : (n?.children || []).map(textOf).join('');
-      assert.equal(rows().length, 3, 'all downloaded episodes are listed by default');
+      const groupRows = () => ui.nodes().filter(n => typeof n.props.className === 'string' && n.props.className.includes('dm-group-row'));
+      const episodeRows = () => ui.nodes().filter(n => typeof n.props.className === 'string' && n.props.className.includes('dm-episode'));
       const input = () => ui.find(n => n.type === 'input' && n.props['aria-label'] === '搜索已下载分集');
+      assert.equal(groupRows().length, 2, 'downloaded seasons are grouped one row per season');
       assert.equal(input().props.value, '');
       assert.ok(String(input().props.placeholder).includes('搜索剧名、季号或集数'), 'search box is shown in the downloaded tab');
       input().props.onChange({ target: { value: '全球杀机' } }); ui.render();
-      assert.equal(rows().length, 1);
-      assert.ok(textOf(rows()[0]).includes('全球杀机：我在宿舍杀穿诡异第五季'));
+      assert.equal(groupRows().length, 1);
+      assert.ok(JSON.stringify(groupRows()[0]).includes('全球杀机：我在宿舍杀穿诡异'));
       assert.ok(ui.text().includes('匹配 1 / 3 集'));
-      assert.ok(ui.text().includes('匹配 1 集'));
+      groupRows()[0].props.onClick(); ui.render();
+      assert.equal(episodeRows().length, 1);
+      assert.ok(JSON.stringify(episodeRows()[0]).includes('S05E03'));
       input().props.onChange({ target: { value: '第五季 第12集' } }); ui.render();
-      assert.equal(rows().length, 1, 'multiple keywords are combined with AND');
-      assert.ok(textOf(rows()[0]).includes('第012集'));
-      input().props.onChange({ target: { value: 'S05E03' } }); ui.render();
-      assert.equal(rows().length, 1, 'SxxExx codes match the episode');
-      assert.ok(textOf(rows()[0]).includes('全球杀机'));
+      assert.equal(groupRows().length, 1, 'multiple keywords are combined with AND');
+      assert.ok(JSON.stringify(groupRows()[0]).includes('从欺骗神明开始'));
+      groupRows()[0].props.onClick(); ui.render();
+      assert.equal(episodeRows().length, 1);
+      assert.ok(JSON.stringify(episodeRows()[0]).includes('S05E12'));
       input().props.onChange({ target: { value: '不存在的剧' } }); ui.render();
-      assert.equal(rows().length, 0);
+      assert.equal(groupRows().length, 0);
       assert.ok(ui.text().includes('没有找到匹配的已下载分集'));
       ui.button('清空搜索').props.onClick(); ui.render();
-      assert.equal(rows().length, 3, 'clearing the search restores every episode');
+      assert.equal(groupRows().length, 2, 'clearing the search restores every season');
       assert.equal(input().props.value, '');
     } finally { ui.unmount(); }
   });

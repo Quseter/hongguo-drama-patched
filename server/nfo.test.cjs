@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { Storage } = require('./storage.cjs');
+const { Library } = require('./library.cjs');
 const { createArtifactsService } = require('./artifacts.cjs');
 const { buildTvshowNfo, buildSeasonNfo, buildMergedSeasonNfo, formatChineseDate, statusLabel } = require('../core/native/nfo');
 const { parsePublicDetails } = require('../core/native/public-details');
@@ -224,6 +225,8 @@ test('nfo: merged output is scheduled after a merge completes (and at startup fo
     const dataRoot = path.join(root, 'data');
     const downloadRoot = path.join(root, 'downloads');
     const store = new Storage(dataRoot, downloadRoot);
+    const library = new Library({ dataRoot, root: downloadRoot });
+    store.library = library;
     const { Queue } = require('./queue.cjs');
     const calls = { scheduled: [], merged: [], season: [] };
     const artifacts = {
@@ -235,18 +238,18 @@ test('nfo: merged output is scheduled after a merge completes (and at startup fo
             episodes: [{ vid: '11', vid_index: 1 }, { vid: '12', vid_index: 2 }] }),
         download: async (task, s) => { fs.writeFileSync(s.output(task), Buffer.from('fake-video')); },
         merge: async (task, s) => {
-            const parts = task.taskIds.map(id => fs.readFileSync(s.output(s.get(id))));
+            const parts = task.sources.map(source => fs.readFileSync(path.join(s.root, source.path)));
             fs.writeFileSync(s.output(task), Buffer.concat(parts));
         },
         verify: async () => ({ w: 1080, h: 1920, duration: 1 }), tools: {},
     };
     const settings = { get: () => ({ max_concurrent: 1 }), update: () => {} };
-    const queue = new Queue({ store, media, settings, autoStart: false, pollMs: 0, artifacts });
-    t.after(async () => { await queue.close(); store.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 }); });
+    const queue = new Queue({ store, library, media, settings, autoStart: false, pollMs: 0, artifacts });
+    t.after(async () => { await queue.close(); library.close(); store.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 }); });
 
     await queue.enqueue({ seriesId: '123', seriesTitle: '测试剧', seriesName: '测试剧', season: 1, episodes: [{ vid: '11', vid_index: 1 }, { vid: '12', vid_index: 2 }], quality: 'auto' });
     queue.drain();
-    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
+    await waitFor(() => library.count() === 2);
     calls.season.length = 0;
 
     const started = await queue.startMerge('123', '', {});

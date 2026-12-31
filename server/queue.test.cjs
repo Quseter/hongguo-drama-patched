@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { Storage } = require('./storage.cjs');
 const { Queue } = require('./queue.cjs');
+const { Library } = require('./library.cjs');
 const { createApp } = require('./index.cjs');
 
 const TOKEN = 'q'.repeat(40);
@@ -39,7 +40,7 @@ function fakeMedia(overrides = {}) {
             update(10, { stage: 'joining', stageText: '正在合并', done: 1, method: '无损快速合并' });
             await tick(5);
             if (signal.aborted) throw Object.assign(new Error('任务已取消'), { code: 'ABORT_ERR' });
-            const parts = task.taskIds.map(id => fs.readFileSync(store.output(store.get(id))));
+            const parts = (task.sources || []).map(source => fs.readFileSync(path.join(store.root, source.path)));
             fs.writeFileSync(store.output(task), Buffer.concat(parts));
             update(98, { stage: 'completed', stageText: '合并完成', done: task.total || task.taskIds.length, method: '无损快速合并' });
         },
@@ -70,52 +71,61 @@ function setup(t, options = {}) {
     const dataRoot = path.join(root, 'data');
     const downloadRoot = path.join(root, 'downloads');
     const store = new Storage(dataRoot, downloadRoot);
+    const library = new Library({ dataRoot, root: downloadRoot });
+    store.library = library;
     const events = [];
     const media = options.media || fakeMedia();
     const queue = new Queue({
-        store, media, settings: settingsWith(options.settings), autoStart: options.autoStart === true, pollMs: 0,
+        store, library, media, settings: settingsWith(options.settings), autoStart: options.autoStart === true, pollMs: 0,
         ...(options.retryDelays ? { retryDelays: options.retryDelays } : {}),
         fileUrl: id => `http://files.test/${id}`,
         broadcast: (event, data) => events.push({ event, data }),
     });
     t.after(async () => {
         await queue.close();
+        library.close();
         store.close();
         fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 });
     });
-    return { root, dataRoot, downloadRoot, store, queue, media, events };
+    return { root, dataRoot, downloadRoot, store, library, queue, media, events };
 }
 
 test('queue: enqueue dedupes, drains to completion and emits desktop-shaped events', async t => {
-    const { store, queue, events } = setup(t);
+    const { store, library, queue, events } = setup(t);
     const first = await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1, title: '开端' }, { vid: '1002', vid_index: 2, title: '发展' }], quality: 'auto' });
     assert.equal(first.added, 2);
     assert.equal(first.requested, 2);
-    const again = await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1003', vid_index: 3, title: '结局' }], quality: 'auto' });
+    const again = await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1, title: '开端' }, { vid: '1003', vid_index: 3, title: '结局' }], quality: 'auto' });
     assert.equal(again.added, 1, 'existing queued episode is reused, only the new one is added');
     assert.equal(store.tasks.filter(task => task.type === 'download').length, 3);
 
     queue.drain();
-    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
-
-    const tasks = queue.listTasks();
-    assert.equal(tasks.length, 3);
-    for (const task of tasks) {
-        assert.equal(task.status, 'completed');
-        assert.equal(task.progress, 100);
-        assert.equal(task.hongguoInfo.series_id, '123');
-        assert.ok(task.title.includes('测试短剧'));
-        assert.ok(fs.existsSync(store.output(store.get(task.id))));
+    // Finished downloads leave 下载任务 (stage 1) and become 已下载 library rows (stage 2).
+    await waitFor(() => library.count() === 3);
+    assert.equal(queue.listTasks().length, 0, 'completed tasks are no longer listed as queue tasks');
+    const entries = library.all().sort((a, b) => a.episodeIndex - b.episodeIndex);
+    assert.equal(entries.length, 3);
+    for (const entry of entries) {
+        assert.equal(entry.seriesId, '123');
+        assert.ok(fs.existsSync(path.join(store.root, entry.path)));
+        assert.equal(entry.size > 0, true);
     }
+    const listed = await queue.libraryList();
+    assert.equal(listed.length, 1, '已下载 groups the season into one row');
+    assert.equal(listed[0].total, 3);
+    assert.equal(listed[0].series_name, '测试短剧');
+    assert.deepEqual(listed[0].episodes.map(ep => ep.vid_index), [1, 2, 3]);
     assert.equal(events.filter(e => e.event === 'download-task-added').length, 3);
     assert.equal(events.filter(e => e.event === 'download-progress').length > 0, true);
     assert.equal(events.filter(e => e.event === 'download-completed').length, 3);
     assert.equal(events.some(e => e.event === 'download-queue-changed'), true);
+    assert.equal(events.some(e => e.event === 'library-changed'), true);
 
-    // completed episodes are not downloaded again
+    // completed episodes are not downloaded again (served from the library)
     const third = await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }], quality: 'auto' });
     assert.equal(third.added, 0);
-    assert.equal(third.tasks[0].status, 'completed');
+    assert.equal(third.reused, 1);
+    assert.equal(library.count(), 3);
 
     // invalid input is rejected
     await assert.rejects(() => queue.enqueue({ seriesId: '123', seriesTitle: 'x', episodes: [{ vid: '9999', vid_index: 9 }] }), /不属于本剧/);
@@ -178,15 +188,15 @@ test('queue: failure is recorded, retry requeues, stop and pause/resume behave l
     assert.equal(resumed.success, true);
     assert.equal(resumed.count, 1);
     queue.drain();
-    await waitFor(() => store.get(queuedId).status === 'completed');
+    await waitFor(() => queue.library.get(queuedId) !== null);
     assert.equal(events.filter(e => e.event === 'download-completed' && e.data.id === queuedId).length, 1);
 });
 
 test('queue: storage usage, series library and file deletion', async t => {
-    const { store, queue } = setup(t);
+    const { store, library, queue } = setup(t);
     await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }] });
     queue.drain();
-    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
+    await waitFor(() => library.count() === 2);
 
     const usage = await queue.storageUsage();
     assert.equal(usage.success, true);
@@ -196,35 +206,36 @@ test('queue: storage usage, series library and file deletion', async t => {
     assert.equal(usage.series[0].series_id, '123');
     assert.equal(usage.series[0].files, 2);
 
-    const library = await queue.seriesList({ downloadedOnly: true });
-    assert.equal(library.length, 1);
-    assert.equal(library[0].completed, 2);
-    assert.equal(library[0].series_title, '测试短剧');
-    assert.deepEqual(library[0].episodes.map(ep => ep.status), ['completed', 'completed']);
+    const series = await queue.seriesList({ downloadedOnly: true });
+    assert.equal(series.length, 1);
+    assert.equal(series[0].completed, 2);
+    assert.equal(series[0].series_title, '测试短剧');
+    assert.deepEqual(series[0].episodes.map(ep => ep.status), ['completed', 'completed']);
 
-    const tasks = queue.listTasks();
-    const removedFile = store.output(store.get(tasks[0].id));
-    const keptFile = store.output(store.get(tasks[1].id));
-    const removed = queue.removeTasks([tasks[0].id], { deleteFiles: true });
+    const entries = library.all().sort((a, b) => a.episodeIndex - b.episodeIndex);
+    const removedFile = path.join(store.root, entries[0].path);
+    const keptFile = path.join(store.root, entries[1].path);
+    const removed = queue.removeTasks([entries[0].id], { deleteFiles: true });
     assert.equal(removed.success, true);
     assert.equal(removed.count, 1);
     assert.equal(removed.fileCount, 1);
     assert.ok(removed.freed > 0);
-    assert.equal(store.row(tasks[0].id), null);
+    assert.equal(library.get(entries[0].id), null);
     assert.equal(fs.existsSync(removedFile), false);
     assert.equal(fs.existsSync(keptFile), true);
 
-    const episodeDelete = queue.deleteEpisodeFile('123', 1);
+    const episodeDelete = queue.deleteEpisodeFile('123', 2);
     assert.equal(episodeDelete.success, true);
     assert.equal(episodeDelete.freed > 0, true);
+    assert.equal(library.count(), 0);
     assert.equal(queue.listTasks().length, 0);
 });
 
 test('merge: start, run, publish and optionally delete sources', async t => {
-    const { store, queue, events } = setup(t);
+    const { store, library, queue, events } = setup(t);
     await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }] });
     queue.drain();
-    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
+    await waitFor(() => library.count() === 2);
 
     const started = await queue.startMerge('123', '', { compatible: false });
     assert.equal(started.success, true);
@@ -241,6 +252,12 @@ test('merge: start, run, publish and optionally delete sources', async t => {
     assert.equal(fs.readFileSync(mergedFile, 'utf8'), 'fake-video:1001fake-video:1002');
     assert.equal(events.some(e => e.event === 'merge-completed' && e.data.id === started.id), true);
     assert.equal((await queue.storageUsage()).series[0].merged, 1);
+    // Stage 3: merged episodes are archived in the library (hidden by default in 已下载, still indexed).
+    assert.equal(library.count(), 2);
+    assert.equal(library.all().every(entry => entry.merged === 1 && entry.mergeId === started.id), true);
+    const listed = await queue.libraryList();
+    assert.equal(listed[0].mergedAll, true);
+    assert.equal(listed[0].merged, 2);
 
     // completed merge records can be removed
     assert.equal(queue.deleteMergeTask(started.id).success, true);
@@ -252,16 +269,17 @@ test('merge: start, run, publish and optionally delete sources', async t => {
     queue.drain();
     await waitFor(() => queue.mergeTasks().some(task => task.id === second.id && task.status === 'completed'));
     assert.equal(queue.listTasks().length, 0);
+    assert.equal(library.count(), 0, 'deleted sources leave the library');
     const completed = events.find(e => e.event === 'merge-completed' && e.data.id === second.id);
     assert.equal(completed.data.cleanedCount, 2);
 });
 
 test('merge: require1080 refuses low resolution episodes', async t => {
     const media = fakeMedia({ verify: async () => ({ w: 720, h: 1280, duration: 10 }) });
-    const { queue } = setup(t, { media });
+    const { library, queue } = setup(t, { media });
     await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }] });
     queue.drain();
-    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
+    await waitFor(() => library.count() === 2);
     await assert.rejects(() => queue.startMerge('123', '', { require1080: true }), /未达到 1080P/);
     assert.equal(queue.mergeTasks().length, 0);
 });
@@ -272,29 +290,32 @@ test('queue: API and worker instances sharing one store never double-download', 
     const downloadRoot = path.join(root, 'downloads');
     const storeA = new Storage(dataRoot, downloadRoot);
     const storeB = new Storage(dataRoot, downloadRoot);
+    const library = new Library({ dataRoot, root: downloadRoot });
+    storeA.library = library; storeB.library = library;
     let calls = 0;
     const media = fakeMedia({
         download: async (task, store, signal, update) => {
             calls += 1;
             update(40);
             await tick(15);
-            fs.writeFileSync(store.output(task), Buffer.from(`multi:${task.vid}`));
+            fs.writeFileSync(store.output(task), Buffer.from('multi:' + task.vid));
             update(100);
         },
     });
-    const queueA = new Queue({ store: storeA, media, settings: settingsWith({ max_concurrent: 2 }), autoStart: false });
-    const queueB = new Queue({ store: storeB, media, settings: settingsWith({ max_concurrent: 2 }), autoStart: false });
+    const queueA = new Queue({ store: storeA, library, media, settings: settingsWith({ max_concurrent: 2 }), autoStart: false });
+    const queueB = new Queue({ store: storeB, library, media, settings: settingsWith({ max_concurrent: 2 }), autoStart: false });
     t.after(async () => {
         await queueA.close(); await queueB.close();
-        storeA.close(); storeB.close();
+        library.close(); storeA.close(); storeB.close();
         fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 });
     });
     const submitted = await queueA.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: EPISODES, quality: 'auto' });
     assert.equal(submitted.added, 3);
     queueA.drain(); queueB.drain();
-    await waitFor(() => queueA.listTasks().every(task => task.status === 'completed'));
+    await waitFor(() => library.count() === 3);
     assert.equal(calls, 3, 'each episode is downloaded exactly once across both instances');
-    assert.equal(queueB.listTasks().every(task => task.status === 'completed'), true);
+    assert.equal(queueA.listTasks().length, 0);
+    assert.equal(queueB.listTasks().length, 0);
 });
 
 test('http: download channels, task events, signed file URLs with range support', async t => {
@@ -303,15 +324,15 @@ test('http: download channels, task events, signed file URLs with range support'
     const downloadRoot = path.join(root, 'downloads');
     const app = createApp({ token: TOKEN, dataRoot, downloadRoot, autoStart: false, pollMs: 0, media: fakeMedia() });
     await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
-    const base = `http://127.0.0.1:${app.server.address().port}`;
+    const base = 'http://127.0.0.1:' + app.server.address().port;
     t.after(async () => {
         await app.close();
         fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 });
     });
 
     const call = async (channel, args = []) => {
-        const response = await fetch(`${base}/api/rpc/${channel}`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
+        const response = await fetch(base + '/api/rpc/' + channel, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
             body: JSON.stringify({ args }),
         });
         return (await response.json()).result;
@@ -325,11 +346,13 @@ test('http: download channels, task events, signed file URLs with range support'
     assert.equal(status0.maxConcurrent, 3, 'default settings carry max_concurrent = 3');
 
     app.queue.drain();
-    const tasks = await waitFor(async () => {
-        const list = await call('get-download-tasks');
-        return list.length === 2 && list.every(task => task.status === 'completed') ? list : null;
+    const groups = await waitFor(async () => {
+        const list = await call('get-library');
+        return list.length === 1 && list[0].total === 2 ? list : null;
     });
+    const entryIds = groups[0].episodes.map(ep => ep.id);
     assert.equal((await call('get-queue-status')).active, 0);
+    assert.equal((await call('get-download-tasks')).length, 0, 'finished downloads moved to 已下载');
 
     const episodes = await call('get-series-episodes', ['123']);
     assert.equal(episodes.success, true);
@@ -338,19 +361,19 @@ test('http: download channels, task events, signed file URLs with range support'
     const fileUrl = episodes.data.episodes[0].fileUrl;
     assert.match(fileUrl, /^\/api\/files\/[a-f0-9-]{36}\?sig=[a-f0-9]{40}$/);
 
-    const full = await fetch(`${base}${fileUrl}`);
+    const full = await fetch(base + fileUrl);
     assert.equal(full.status, 200);
     assert.equal(full.headers.get('content-type'), 'video/mp4');
     assert.equal(await full.text(), 'fake-video:1001');
 
-    const partial = await fetch(`${base}${fileUrl}`, { headers: { Range: 'bytes=0-3' } });
+    const partial = await fetch(base + fileUrl, { headers: { Range: 'bytes=0-3' } });
     assert.equal(partial.status, 206);
     assert.equal(partial.headers.get('content-range'), 'bytes 0-3/15');
     assert.equal(await partial.text(), 'fake');
 
-    const denied = await fetch(`${base}${fileUrl.replace(/sig=[a-f0-9]+/, 'sig=' + '0'.repeat(40))}`);
+    const denied = await fetch(base + fileUrl.replace(/sig=[a-f0-9]+/, 'sig=' + '0'.repeat(40)));
     assert.equal(denied.status, 401);
-    const deniedMissing = await fetch(`${base}/api/files/${tasks[0].id}`);
+    const deniedMissing = await fetch(base + '/api/files/' + entryIds[0]);
     assert.equal(deniedMissing.status, 401);
 
     const storage = await call('get-storage-usage');
@@ -359,8 +382,6 @@ test('http: download channels, task events, signed file URLs with range support'
     const summary = await call('get-series-list', [{ downloadedOnly: true }]);
     assert.equal(summary.length, 1);
     assert.equal(summary[0].completed, 2);
-    const detail = await call('get-download-tasks');
-    assert.equal(detail[0].status, 'completed');
     const ffmpeg = await call('get-ffmpeg-status');
     assert.equal(ffmpeg.success, true);
 
@@ -371,14 +392,15 @@ test('http: download channels, task events, signed file URLs with range support'
     const stopped = await call('stop-download', [singleTask.id]);
     assert.equal(stopped.success, true);
     assert.equal((await call('get-download-tasks')).find(task => task.id === singleTask.id).status, 'stopped');
-    const deleted = await call('delete-tasks', [[tasks[0].id], { deleteFiles: true }]);
+    const deleted = await call('delete-tasks', [[entryIds[0]], { deleteFiles: true }]);
     assert.equal(deleted.success, true);
     assert.equal(deleted.count, 1);
     assert.equal(deleted.fileCount, 1);
     const afterDelete = await call('get-download-tasks');
-    assert.equal(afterDelete.length, 2, 'one completed episode left plus the stopped single-episode task');
-    assert.equal(afterDelete.some(task => task.id === tasks[0].id), false);
-    assert.equal(afterDelete.filter(task => task.status === 'completed').length, 1);
+    assert.equal(afterDelete.length, 1, 'only the stopped single-episode task remains in 下载任务');
+    assert.equal(afterDelete[0].status, 'stopped');
+    const afterLibrary = await call('get-library');
+    assert.equal(afterLibrary[0].total, 1, 'one completed episode left in 已下载');
     const merged = await call('merge-series', ['123', '', {}]);
     assert.equal(merged.success, true);
     assert.equal(merged.count, 1, 'only the remaining completed episode is merged');
@@ -409,14 +431,14 @@ test('queue: api role consumes downloads automatically and reports byte progress
     };
     const app = createApp({ token: TOKEN, dataRoot, downloadRoot, role: 'api', media });
     await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
-    const base = `http://127.0.0.1:${app.server.address().port}`;
+    const base = 'http://127.0.0.1:' + app.server.address().port;
     t.after(async () => {
         await app.close();
         fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 });
     });
     const call = async (channel, args = []) => {
-        const response = await fetch(`${base}/api/rpc/${channel}`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${TOKEN}` },
+        const response = await fetch(base + '/api/rpc/' + channel, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
             body: JSON.stringify({ args }),
         });
         return (await response.json()).result;
@@ -424,14 +446,14 @@ test('queue: api role consumes downloads automatically and reports byte progress
 
     const queued = await call('hongguo-download-batch', [{ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1, title: '开端' }], quality: 'auto' }]);
     assert.equal(queued.success, true);
-    // No manual drain(): the api role must consume its own queue.
-    const tasks = await waitFor(async () => {
-        const list = await call('get-download-tasks');
-        return list.length === 1 && list[0].status === 'completed' ? list : null;
+    // No manual drain(): the api role must consume its own queue and move the result into the library.
+    const groups = await waitFor(async () => {
+        const list = await call('get-library');
+        return list.length === 1 && list[0].total === 1 ? list : null;
     });
-    assert.equal(tasks[0].progress, 100);
-    assert.equal(tasks[0].totalBytes, 1000);
-    assert.equal(tasks[0].receivedBytes, 1000);
+    assert.equal(groups[0].episodes[0].size, 'role-api-video'.length);
+    assert.equal(groups[0].series_name, '测试短剧');
+    assert.equal((await call('get-download-tasks')).length, 0);
 });
 
 test('storage: artifact survives NAS ctime bumps but rejects a size change', async t => {
@@ -463,11 +485,11 @@ test('storage: artifact survives NAS ctime bumps but rejects a size change', asy
 });
 
 test('merge: multi-series batch queues in order and runs one merge at a time', async t => {
-    const { store, queue, events } = setup(t);
+    const { store, library, queue, events } = setup(t);
     await queue.enqueue({ seriesId: '123', seriesTitle: '第一部', episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }], quality: 'auto' });
     await queue.enqueue({ seriesId: '456', seriesTitle: '第二部', episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }, { vid: '1003', vid_index: 3 }], quality: 'auto' });
     queue.drain();
-    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
+    await waitFor(() => library.count() === 5);
 
     const batch = await queue.startMergeMany([{ seriesId: '123' }, { seriesId: '456' }], {});
     assert.equal(batch.success, true);
@@ -489,8 +511,8 @@ test('merge: multi-series batch queues in order and runs one merge at a time', a
     assert.equal(fs.readFileSync(store.output(store.get(batch.items[1].id)), 'utf8'), 'fake-video:1001fake-video:1002fake-video:1003');
 
     // Explicit episode subset merges only the selected episodes, in episode order.
-    const ep2 = store.tasks.find(task => task.type === 'download' && task.seriesId === '456' && task.episodeIndex === 2);
-    const ep3 = store.tasks.find(task => task.type === 'download' && task.seriesId === '456' && task.episodeIndex === 3);
+    const ep2 = library.all().find(entry => entry.seriesId === '456' && entry.episodeIndex === 2);
+    const ep3 = library.all().find(entry => entry.seriesId === '456' && entry.episodeIndex === 3);
     const subset = await queue.startMergeMany([{ seriesId: '456', taskIds: [ep3.id, ep2.id] }], {});
     assert.equal(subset.items[0].total, 2);
     queue.drain();
@@ -500,7 +522,7 @@ test('merge: multi-series batch queues in order and runs one merge at a time', a
 });
 
 test('naming: confirmed metadata drives localized episode and merge paths without ids', async t => {
-    const { store, queue, dataRoot, downloadRoot } = setup(t);
+    const { store, library, queue, dataRoot, downloadRoot } = setup(t);
     await queue.enqueue({
         seriesId: '123', seriesTitle: '原始 标题 第二季', seriesName: '我的剧名', season: 2, episodeOffset: 10,
         episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }], quality: 'auto',
@@ -514,12 +536,14 @@ test('naming: confirmed metadata drives localized episode and merge paths withou
     assert.equal(store.relativeArtifactPath(tasks[0]).includes(tasks[0].id), false);
 
     queue.drain();
-    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
-    assert.equal(fs.existsSync(store.filePath(tasks[0])), true);
-    const view = queue.listTasks().find(task => task.id === tasks[0].id);
-    assert.equal(view.filename, '我的剧名S02E11.mp4');
-    assert.equal(view.hongguoInfo.season, 2);
-    assert.equal(view.hongguoInfo.episode_code, 'S02E11');
+    await waitFor(() => library.count() === 2);
+    const entry = library.get(tasks[0].id);
+    assert.equal(entry.path, path.join('分集版', '我的剧名', '我的剧名 第02季', '我的剧名S02E11.mp4'));
+    assert.equal(entry.episodeNumber, 11);
+    assert.equal(entry.season, 2);
+    assert.equal(fs.existsSync(path.join(store.root, entry.path)), true);
+    const listed = await queue.libraryList();
+    assert.equal(listed[0].episodes[0].episode_code, 'S02E11');
 
     const merged = await queue.startMerge('123', '', {});
     assert.equal(merged.outputName, '我的剧名S00E02.mp4');
@@ -614,65 +638,68 @@ test('storage: legacy layout files are migrated to localized names on startup', 
     assert.equal(migrated.artifact(task).stat.size, 18);
 });
 
-test('download task listings stay responsive while series file checks wait on slow storage', async t => {
-    const { queue } = setup(t);
+test('download task listings only include unfinished work while finished downloads live in the library', async t => {
+    const { library, queue } = setup(t);
     await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }] });
     queue.drain();
-    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
+    await waitFor(() => library.count() === 2);
 
-    const original = fs.promises.lstat;
-    let release; const gate = new Promise(resolve => { release = resolve; });
-    fs.promises.lstat = async (...args) => { await gate; return original(...args); };
-    try {
-        const listing = queue.seriesList({ downloadedOnly: true });
-        // Task listing is CPU/SQLite only and must resolve immediately even while file stats are blocked.
-        const tasks = queue.listTasks();
-        assert.equal(tasks.length, 2);
-        assert.equal(tasks.every(task => task.status === 'completed'), true);
-        release();
-        const library = await listing;
-        assert.equal(library.length, 1);
-        assert.equal(library[0].completed, 2);
-    } finally {
-        release();
-        fs.promises.lstat = original;
-    }
+    // 下载任务 lists queue rows only; the folder-backed library answers 已下载 without touching tasks.
+    assert.equal(queue.listTasks().length, 0);
+    const listed = await queue.libraryList();
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].total, 2);
+    assert.equal(listed[0].mergedAll, false);
+
+    // The folder scan is idempotent: everything already indexed, nothing added or removed.
+    const scan = await queue.rescanLibrary();
+    assert.equal(scan.success, true);
+    assert.equal(scan.added, 0);
+    assert.equal(scan.removed, 0);
+    assert.equal(scan.total, 2);
 });
 
-test('archive: removing download records keeps files, downloaded library and merge usable', async t => {
-    const { store, queue } = setup(t);
+test('library: removing an index row keeps the file, scan does not re-add it, and merge still works', async t => {
+    const { store, library, queue } = setup(t);
     await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }] });
     queue.drain();
-    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
-    const ids = queue.listTasks().map(task => task.id);
-    const readAll = () => ids.map(id => fs.readFileSync(store.output(store.get(id)), 'utf8'));
-    const before = readAll();
+    await waitFor(() => library.count() === 2);
+    const entries = library.all().sort((a, b) => a.episodeIndex - b.episodeIndex);
+    const firstFile = path.join(store.root, entries[0].path);
+    const keptFile = path.join(store.root, entries[1].path);
+    const before = fs.readFileSync(firstFile, 'utf8');
 
-    const archived = queue.archiveTasks(ids);
-    assert.equal(archived.success, true);
-    assert.equal(archived.count, 2);
-    // Records stay (flagged archived, hidden from 下载任务) and local files are untouched.
-    const listed = queue.listTasks();
-    assert.equal(listed.length, 2);
-    assert.equal(listed.every(task => task.archived === true && task.status === 'completed'), true);
-    assert.deepEqual(readAll(), before);
+    // Removing the index row without deleting the file keeps the media but hides it from 已下载.
+    const removed = queue.removeTasks([entries[0].id], { deleteFiles: false });
+    assert.equal(removed.success, true);
+    assert.equal(removed.count, 1);
+    assert.equal(removed.fileCount, 0);
+    assert.equal(library.get(entries[0].id), null);
+    assert.equal(fs.readFileSync(firstFile, 'utf8'), before);
 
-    // 已下载分集 / 合并整部剧 still see and use them.
-    const library = await queue.seriesList({ downloadedOnly: true });
-    assert.equal(library.length, 1);
-    assert.equal(library[0].completed, 2);
+    // A folder scan must not resurrect the removed episode, while the remaining one is still indexed.
+    const scan = await queue.rescanLibrary();
+    assert.equal(scan.added, 0);
+    assert.equal(scan.removed, 0);
+    assert.equal(library.count(), 1);
+
+    // 合并整部剧 still sees and merges the remaining library episode.
     const started = await queue.startMerge('123', '', { compatible: false });
     assert.equal(started.success, true);
+    assert.equal(started.count, 1);
     queue.drain();
     await waitFor(() => queue.mergeTasks().some(task => task.id === started.id && task.status === 'completed'));
-    assert.equal(fs.readFileSync(store.output(store.get(started.id)), 'utf8'), 'fake-video:1001fake-video:1002');
+    assert.equal(fs.readFileSync(store.output(store.get(started.id)), 'utf8'), 'fake-video:1002');
 
-    // Re-requesting an archived episode brings its record back into the task list.
-    await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }] });
-    assert.equal(queue.listTasks().some(task => task.hongguoInfo?.vid === '1001' && task.archived !== true), true);
+    // Asking for the removed episode again downloads it and brings it back into 已下载.
+    const again = await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }], quality: 'auto' });
+    assert.equal(again.added, 1);
+    queue.drain();
+    await waitFor(() => library.count() === 2);
+    assert.equal(fs.existsSync(keptFile), true);
 });
 
-test('archive: archived stopped tasks stay hidden from resumeAll', async t => {
+test('queue: removing a stopped task drops its queue record and resumeAll does not bring it back', async t => {
     const media = fakeMedia({ download: async () => { throw new Error('下载失败'); } });
     const { queue } = setup(t, { media });
     await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }] });
@@ -680,9 +707,9 @@ test('archive: archived stopped tasks stay hidden from resumeAll', async t => {
     await waitFor(() => queue.listTasks().some(task => task.status === 'failed'));
     const id = queue.listTasks()[0].id;
     assert.equal(queue.archiveTasks([id]).success, true);
+    assert.equal(queue.listTasks().length, 0);
     assert.equal(queue.resumeAll().count, 0);
-    assert.equal(queue.listTasks()[0].archived, true);
-    assert.equal(queue.listTasks()[0].status, 'failed');
+    assert.equal(queue.listTasks().length, 0);
 });
 
 test('queue: temporary source failures schedule bounded automatic retries and can be stopped or paused', async t => {
@@ -706,7 +733,7 @@ test('queue: temporary source failures schedule bounded automatic retries and ca
             update(100);
         },
     });
-    const { store, queue, events } = setup(t, { media, settings: { max_concurrent: 1 }, retryDelays: { rejection: [50, 90] } });
+    const { store, library, queue, events } = setup(t, { media, settings: { max_concurrent: 1 }, retryDelays: { rejection: [50, 90] } });
 
     // 1) transient empty response waits for its retry slot, then succeeds
     await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }] });
@@ -721,8 +748,8 @@ test('queue: temporary source failures schedule bounded automatic retries and ca
     assert.ok(failedEvent && failedEvent.data.retryAt > 0, 'download-failed event carries retryAt for the waiting UI');
     await tick(90);
     queue.drain();
-    await waitFor(() => taskOf('1001')?.status === 'completed');
-    assert.equal(store.get(waiting.id).sourceRetries, undefined, 'completed task clears retry counters');
+    await waitFor(() => library.get(waiting.id) !== null);
+    assert.equal(queue.listTasks().some(task => task.id === waiting.id), false, 'completed task leaves the queue');
 
     // 2) bounded retries: after the configured attempts the task stays failed without a retry slot
     await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1002', vid_index: 2 }] });
@@ -750,71 +777,68 @@ test('queue: temporary source failures schedule bounded automatic retries and ca
 });
 
 test('maintenance: backup + compact keeps records and archived history does not count toward the task limit', async t => {
-    const { store, dataRoot, queue } = setup(t);
+    const { store, library, dataRoot, queue } = setup(t);
     await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }] });
     queue.drain();
-    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
-    const ids = queue.listTasks().map(task => task.id);
-    const before = ids.map(id => fs.readFileSync(store.output(store.get(id)), 'utf8'));
+    await waitFor(() => library.count() === 2);
+    const ids = library.all().map(entry => entry.id);
+    const paths = ids.map(id => path.join(store.root, library.get(id).path));
+    const before = paths.map(file => fs.readFileSync(file, 'utf8'));
 
-    // Simulate a library whose archived history already fills the old 10k row ceiling.
+    // Simulate a task table whose archived history already fills the old 10k row ceiling.
     store.tx(() => {
         const insert = store.db.prepare('INSERT INTO tasks (id, status, type, data) VALUES (?, ?, ?, ?)');
         for (let i = 0; i < 9990; i += 1) {
-            const id = `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
-            const row = JSON.stringify({ id, type: 'download', seriesId: '999', vid: `9${i}`, episodeIndex: i + 1, quality: 'auto', status: 'completed', archived: true, progress: 100 });
+            const id = '00000000-0000-4000-8000-' + String(i).padStart(12, '0');
+            const row = JSON.stringify({ id, type: 'download', seriesId: '999', vid: '9' + i, episodeIndex: i + 1, quality: 'auto', status: 'completed', archived: true, progress: 100 });
             insert.run(id, 'completed', 'download', row);
         }
     });
     const counts = store.taskCounts();
-    assert.deepEqual({ total: counts.total, archived: counts.archived, active: counts.active }, { total: 9992, archived: 9990, active: 2 });
+    assert.deepEqual({ total: counts.total, archived: counts.archived, pending: counts.pending }, { total: 9990, archived: 9990, pending: 0 });
 
-    // Visible tasks are still far below the cap, so a new download can be queued.
-    const more = await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1003', vid_index: 3 }] });
+    // The queue is empty, so a new download can always be queued regardless of archived history.
+    const more = await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1003', vid_index: 3 }], quality: 'auto' });
     assert.equal(more.added, 1);
 
     const result = queue.maintainTasks();
     assert.equal(result.success, true);
     assert.ok(result.backup.file.startsWith('backups'));
-    assert.equal(result.backup.count, 9993);
+    assert.equal(result.backup.count, 9991);
     assert.equal(fs.existsSync(path.join(dataRoot, result.backup.file)), true, 'backup file is written under data/backups');
-    assert.equal(store.taskCounts().total, 9993, 'maintenance never deletes records');
-    assert.deepEqual(ids.map(id => fs.readFileSync(store.output(store.get(id)), 'utf8')), before, 'download files are untouched');
+    assert.equal(store.taskCounts().total, 9991, 'maintenance never deletes records');
+    assert.deepEqual(paths.map(file => fs.readFileSync(file, 'utf8')), before, 'download files are untouched');
 
+    // Removing the 已下载 rows keeps the files and leaves the queue untouched.
     assert.equal(queue.archiveTasks(ids).success, true);
-    const listed = queue.listTasks();
-    assert.equal(listed.filter(task => task.archived === true && task.hongguoInfo?.series_id === '123').length, 2);
+    assert.equal(library.count(), 0);
+    assert.equal(paths.every(file => fs.existsSync(file)), true);
+    assert.equal(queue.listTasks().length, 1);
 });
 
-test('enqueue: corrected name/season renames finished files, restores archived records and re-downloads missing ones', async t => {
-    const { store, queue } = setup(t);
+test('enqueue: corrected name/season renames finished files and re-downloads missing ones', async t => {
+    const { store, library, queue } = setup(t);
     const title = '全球杀机:我在宿舍杀穿诡异第五季';
     await queue.enqueue({ seriesId: '123', seriesTitle: title, episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }], quality: 'auto' });
     queue.drain();
-    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
-    const first = store.tasks.find(task => task.vid === '1001');
-    const second = store.tasks.find(task => task.vid === '1002');
-    const ids = [first.id, second.id];
+    await waitFor(() => library.count() === 2);
+    const entries = library.all().sort((a, b) => a.episodeIndex - b.episodeIndex);
+    const [first, second] = entries;
     // ASCII colon in the API title becomes the full-width "：" so this season shares the show's folder.
-    assert.equal(store.metaOf(first).seriesName, '全球杀机：我在宿舍杀穿诡异');
-    const oldShowDir = path.dirname(path.dirname(store.output(first)));
-    assert.ok(store.output(first).includes('全球杀机：我在宿舍杀穿诡异'));
+    assert.equal(first.seriesName, '全球杀机：我在宿舍杀穿诡异');
+    const firstPath = path.join(store.root, first.path);
+    const oldShowDir = path.dirname(path.dirname(firstPath));
+    assert.ok(firstPath.includes('全球杀机：我在宿舍杀穿诡异'));
 
     // Same name/season again: fully reused, no re-download.
     const same = await queue.enqueue({ seriesId: '123', seriesTitle: title, episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }], quality: 'auto' });
     assert.equal(same.added, 0);
     assert.equal(same.reused, 2);
     assert.equal(same.renamed, 0);
+    assert.equal(queue.listTasks().length, 0);
 
-    // Re-submitting an archived (removed from 下载任务) completed episode brings it back into view.
-    assert.equal(queue.archiveTasks(ids).success, true);
-    const restored = await queue.enqueue({ seriesId: '123', seriesTitle: title, episodes: [{ vid: '1001', vid_index: 1 }], quality: 'auto' });
-    assert.equal(restored.reused, 1);
-    assert.equal(store.get(ids[0]).archived, undefined);
-
-    // Corrected name: one finished file is moved to the new path, the missing one is re-downloaded and both records leave the archive.
-    assert.equal(queue.archiveTasks(ids).success, true);
-    fs.rmSync(store.output(first));
+    // Corrected name: one finished file is moved to the new path, the missing one is re-downloaded.
+    fs.rmSync(firstPath);
     const corrected = await queue.enqueue({
         seriesId: '123', seriesTitle: title, seriesName: '改过的剧名', season: 5, episodeOffset: 0,
         episodes: [{ vid: '1001', vid_index: 1 }, { vid: '1002', vid_index: 2 }], quality: 'auto',
@@ -823,16 +847,17 @@ test('enqueue: corrected name/season renames finished files, restores archived r
     assert.equal(corrected.added, 1, 'the missing file is queued again');
     assert.equal(corrected.requeued, 1);
     queue.drain();
-    await waitFor(() => queue.listTasks().every(task => task.status === 'completed'));
-    const moved = store.get(ids[1]), redownloaded = store.get(ids[0]);
-    assert.equal(moved.archived, undefined);
-    assert.equal(redownloaded.archived, undefined);
-    assert.ok(store.output(moved).includes('改过的剧名'));
-    assert.ok(store.output(redownloaded).includes('改过的剧名'));
-    assert.equal(store.artifact(moved).stat.size > 0, true);
-    assert.equal(fs.readFileSync(store.output(redownloaded), 'utf8'), 'fake-video:1001');
+    await waitFor(() => library.count() === 2);
+    const after = library.all();
+    const moved = after.find(entry => entry.vid === '1002');
+    const redownloaded = after.find(entry => entry.vid === '1001');
+    assert.ok(moved.path.includes('改过的剧名'));
+    assert.ok(redownloaded.path.includes('改过的剧名'));
+    assert.equal(fs.readFileSync(path.join(store.root, redownloaded.path), 'utf8'), 'fake-video:1001');
+    assert.equal(fs.existsSync(path.join(store.root, moved.path)), true);
     assert.equal(fs.existsSync(oldShowDir), false, 'the old empty show folder is cleaned up');
-    assert.equal(queue.listTasks().filter(task => task.archived !== true).length, 2);
+    assert.equal(queue.listTasks().length, 0);
+    assert.equal(second.id, moved.id);
 });
 
 test('limit: finished downloads are library entries and never count toward the task limit', async t => {
@@ -865,5 +890,20 @@ test('limit: finished downloads are library entries and never count toward the t
     await assert.rejects(
         () => second.queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }], quality: 'auto' }),
         error => error.status === 409 && /未完成的下载任务已达上限/.test(error.message),
+    );
+
+    // The cap is configurable through settings (max_queue_tasks, default 10000).
+    const third = setup(t, { settings: { max_queue_tasks: 100 } });
+    third.store.tx(() => {
+        const insert = third.store.db.prepare('INSERT INTO tasks (id, status, type, data) VALUES (?, ?, ?, ?)');
+        for (let i = 0; i < 100; i += 1) {
+            const id = '40000000-0000-4000-8000-' + String(i).padStart(12, '0');
+            const row = JSON.stringify({ id, type: 'download', seriesId: '997', vid: '5' + i, episodeIndex: i + 1, quality: 'auto', status: 'queued', progress: 0 });
+            insert.run(id, 'queued', 'download', row);
+        }
+    });
+    await assert.rejects(
+        () => third.queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', episodes: [{ vid: '1001', vid_index: 1 }], quality: 'auto' }),
+        error => error.status === 409 && /未完成的下载任务已达上限（100 条）/.test(error.message),
     );
 });
