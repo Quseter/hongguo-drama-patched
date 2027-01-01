@@ -55,6 +55,19 @@ function sourceFailureHasEmpty(error) {
   return Array.isArray(error?.sources) && error.sources.some(item => item.code === 'EMPTY_RESPONSE');
 }
 
+// Every App attempt came back as a blank HTTP 200 (or its immediate cousins) while the public web
+// refuses the episode: that is the signature of upstream throttling the whole egress, not of one
+// broken episode. Hammering retries in that state keeps the throttle alive, so the queue pauses as a whole.
+function isSourceEmptyOutage(error) {
+  if (error?.code !== 'SOURCE_UNAVAILABLE' || !Array.isArray(error.sources)) return false;
+  const app = error.sources.filter(item => item.source === 'app' || item.source === 'app_race');
+  const codes = app.map(item => item.code);
+  return codes.includes('EMPTY_RESPONSE')
+    && codes.every(code => ['EMPTY_RESPONSE', 'TIMEOUT', 'HTTP_502', 'HTTP_503', 'HTTP_504', 'NETWORK_ERROR'].includes(code));
+}
+
+const DEFAULT_BREAKER = Object.freeze({ threshold: 3, initialMs: 2 * 60 * 1000, maxMs: 60 * 60 * 1000 });
+
 function sourceFailureIsTransient(error) {
   const sources = Array.isArray(error?.sources) ? error.sources : [];
   // A timeout on another route cannot repair an explicit App/device rejection.
@@ -123,7 +136,7 @@ function metaFromOptions(options) {
 }
 
 class Queue {
-  constructor({ store, media, settings, broadcast = () => {}, fileUrl = null, owner = crypto.randomUUID(), leaseMs = LEASE_MS, autoStart = true, pollMs = 0, artifacts = null, retryDelays = null, library = null }) {
+  constructor({ store, media, settings, broadcast = () => {}, fileUrl = null, owner = crypto.randomUUID(), leaseMs = LEASE_MS, autoStart = true, pollMs = 0, artifacts = null, retryDelays = null, library = null, sourceBreaker = null }) {
     this.store = store;
     this.media = media;
     this.settings = settings;
@@ -153,6 +166,68 @@ class Queue {
       transfer: Array.isArray(retryDelays?.transfer) ? retryDelays.transfer : TRANSFER_RETRY_DELAYS,
       rejection: Array.isArray(retryDelays?.rejection) ? retryDelays.rejection : REJECTION_RETRY_DELAYS,
     };
+    this.breaker = {
+      threshold: Number.isFinite(Number(sourceBreaker?.threshold)) && Number(sourceBreaker.threshold) > 0 ? Number(sourceBreaker.threshold) : DEFAULT_BREAKER.threshold,
+      initialMs: Number.isFinite(Number(sourceBreaker?.initialMs)) && Number(sourceBreaker.initialMs) > 0 ? Number(sourceBreaker.initialMs) : DEFAULT_BREAKER.initialMs,
+      maxMs: Number.isFinite(Number(sourceBreaker?.maxMs)) && Number(sourceBreaker.maxMs) > 0 ? Number(sourceBreaker.maxMs) : DEFAULT_BREAKER.maxMs,
+    };
+    this.sourceStreak = 0;
+    this.sourceOutageTasks = new Set();
+    this.sourceCooldownUntil = 0;
+    this.sourceCooldownMs = 0;
+    this.sourceProbe = false;
+    this.sourceTimer = null;
+  }
+
+  // Global source circuit breaker: when every App route answers blank, pause all download claims,
+  // then let exactly one probe task through after the cooldown. Consecutive failures double the wait
+  // (2 → 4 → 8 → 16 → 32 → 60 minutes max); any successful download resets it.
+  noteSourceEmptyOutage(taskId) {
+    if (this.sourceCooldownUntil > Date.now()) return;
+    if (this.sourceProbe) {
+      this.sourceProbe = false;
+      this.sourceOutageTasks.clear();
+      this.sourceStreak = 0;
+      this.sourceCooldownMs = Math.min(this.breaker.maxMs, Math.max(this.sourceCooldownMs * 2, this.breaker.initialMs));
+      this.sourceCooldownUntil = Date.now() + this.sourceCooldownMs;
+      console.log(`[queue] 上游取源探测仍为空响应，暂停取源 ${Math.round(this.sourceCooldownMs / 60000)} 分钟`);
+      this.emit('download-queue-changed', {});
+      this.armSourceTimer();
+      return;
+    }
+    if (taskId) this.sourceOutageTasks.add(taskId);
+    if (this.sourceOutageTasks.size < this.breaker.threshold) return;
+    this.sourceOutageTasks.clear();
+    this.sourceStreak = 0;
+    this.sourceCooldownMs = Math.min(this.breaker.maxMs, this.sourceCooldownMs ? this.sourceCooldownMs * 2 : this.breaker.initialMs);
+    this.sourceCooldownUntil = Date.now() + this.sourceCooldownMs;
+    console.log(`[queue] 连续 ${this.breaker.threshold} 个分集取源全部返回空响应，疑似上游限流：暂停取源 ${Math.round(this.sourceCooldownMs / 60000)} 分钟，之后只放行 1 个探测任务`);
+    this.emit('download-queue-changed', {});
+    this.armSourceTimer();
+  }
+
+  noteSourceSuccess() {
+    if (!this.sourceCooldownMs && !this.sourceProbe && !this.sourceStreak && !this.sourceCooldownUntil && !this.sourceOutageTasks?.size) return;
+    if (this.sourceCooldownMs || this.sourceProbe) console.log('[queue] 取源已恢复，解除上游空响应冷却');
+    this.sourceStreak = 0;
+    this.sourceOutageTasks?.clear();
+    this.sourceCooldownMs = 0;
+    this.sourceCooldownUntil = 0;
+    this.sourceProbe = false;
+    clearTimeout(this.sourceTimer);
+    this.sourceTimer = null;
+  }
+
+  armSourceTimer() {
+    clearTimeout(this.sourceTimer);
+    this.sourceTimer = null;
+    if (this.stopped || !this.sourceCooldownUntil) return;
+    const wait = Math.max(100, this.sourceCooldownUntil - Date.now());
+    this.sourceTimer = setTimeout(() => {
+      this.sourceTimer = null;
+      if (!this.stopped && this.autoStart) this.drain();
+    }, wait);
+    if (this.sourceTimer.unref) this.sourceTimer.unref();
   }
 
   emit(event, data) {
@@ -220,7 +295,15 @@ class Queue {
     try {
       this.promoteDueRetries();
       this.armRetryTimer();
-      while (!this.stopped && this.active.size < this.concurrency()) {
+      if (this.sourceCooldownUntil) {
+        if (Date.now() < this.sourceCooldownUntil) { this.armSourceTimer(); return; }
+        // Cooldown elapsed: allow exactly one download probe; a success lifts the breaker, an empty
+        // response doubles the next cooldown.
+        this.sourceCooldownUntil = 0;
+        this.sourceProbe = true;
+      }
+      const limit = this.sourceProbe ? Math.min(1, this.concurrency()) : this.concurrency();
+      while (!this.stopped && this.active.size < limit) {
         let peek;
         try { peek = this.store.nextQueued(); } catch { this.stopped = true; return; }
         if (!peek) return;
@@ -331,6 +414,7 @@ class Queue {
     const job = (async () => {
       try {
         await this.media[task.type](task, this.store, controller.signal, update);
+        if (task.type === 'download') this.noteSourceSuccess();
         if (!lost && !storageFailed && task.status === 'running') {
           if (task.type === 'merge') await this.finalizeMerge(task);
           if (!this.store.completeOwned(task, this.owner)) lost = true;
@@ -350,6 +434,7 @@ class Queue {
                 const label = task.seriesTitle ? `《${safeTitle(task.seriesTitle)}》` : '';
                 console.warn(`[queue] 下载失败 ${label}第 ${task.episodeIndex || '?'} 集 (vid=${task.vid || ''})：${detail || safeError(error).slice(0, 120)}${retry ? `；${retry.sourceRetries}/${retry.sourceRetryLimit} 稍后自动重试` : ''}`);
               } catch {}
+              if (isSourceEmptyOutage(error)) this.noteSourceEmptyOutage(task.id);
             }
             const changes = retry
               ? { status: 'failed', error: retry.error, retryAt: retry.retryAt, sourceRetries: retry.sourceRetries, sourceRetryLimit: retry.sourceRetryLimit }
@@ -1521,6 +1606,7 @@ class Queue {
     clearInterval(this.pollTimer);
     clearTimeout(this.downloadTimer);
     clearTimeout(this.retryTimer);
+    clearTimeout(this.sourceTimer);
     try { this.store.interruptOwned(this.owner, '服务已停止，请手动重试'); } catch {}
     for (const controller of this.controllers.values()) { try { controller.abort(); } catch {} }
     if (this.jobs.size) {

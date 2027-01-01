@@ -37,7 +37,7 @@ async function verify(file, quality, signal, expectedDuration = 0) {
 function mediaGuard(value) {
   const url = new URL(value);
   const domains = ['qznovelvod.com', 'fqnovelvod.com', 'douyinvod.com', 'bytecdn.cn', 'bytecdn.com', 'ibytedtos.com', 'bdcgslb.com'];
-  if (url.protocol !== 'https:' || url.username || url.password || (url.port && url.port !== '443') || !domains.some(domain => url.hostname === domain || url.hostname.endsWith(`.${domain}`))) throw fail('片源不属于允许的官方 HTTPS CDN');
+  if (url.protocol !== 'https:' || url.username || url.password || (url.port && url.port !== '443') || !domains.some(domain => url.hostname === domain || url.hostname.endsWith(`.${domain}`))) throw fail(`片源不属于允许的官方 HTTPS CDN（${url.hostname}）`);
   const guarded = webMediaRequestOptions(value);
   const redirect = guarded.beforeRedirect;
   return { ...guarded, proxy: false, beforeRedirect(options, response, request) { mediaGuard(new URL(response.headers.location, request.url).href); redirect(options, response, request); } };
@@ -96,7 +96,17 @@ async function download(task, store, signal, update) {
     else fs.renameSync(input, output);
     update(96);
     const actual = await verify(output, task.quality, signal, Number(info.duration) || 0);
-    if (info.width && info.height && (actual.w !== Number(info.width) || actual.h !== Number(info.height))) throw fail('实际画面尺寸与片源不一致');
+    if (info.width && info.height && (actual.w !== Number(info.width) || actual.h !== Number(info.height))) {
+      // The App model sometimes advertises a rounded/odd size (e.g. 1282x720 or 1080p label on a
+      // 720p file) while the actual stream is still the same aspect ratio. Only reject sources whose
+      // shape really differs (portrait vs landscape, wrong cut), not tiny metadata discrepancies.
+      const expectedRatio = Number(info.width) / Number(info.height);
+      const actualRatio = actual.w / actual.h;
+      if (Math.abs(actualRatio - expectedRatio) / expectedRatio > 0.08) {
+        throw fail(`实际画面尺寸与片源不一致（片源 ${info.width}x${info.height}，实际 ${actual.w}x${actual.h}）`);
+      }
+      console.warn(`[media] 片源标称 ${info.width}x${info.height} 与实际 ${actual.w}x${actual.h} 不一致但比例一致，按实际尺寸继续`);
+    }
     signal.throwIfAborted(); store.output(task);
     publishMergedOutput(output, destination);
   } finally { fs.rmSync(work, { recursive: true, force: true }); }

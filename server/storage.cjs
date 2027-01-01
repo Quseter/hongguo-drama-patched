@@ -27,13 +27,16 @@ const EXHAUSTED_SOURCE_PERMANENT = /(?:不满足|未降级|暂未提供兼容|�
 // A download that burned its whole automatic-retry budget on a transient source outage (empty App
 // response, registration rejected, public page refusing the episode) can be revived once after an
 // upgrade/restart so the user does not have to re-submit dozens of episodes by hand.
+const SOURCE_REVIVE_GEN = 2;
 function isExhaustedSourceFailure(task) {
   if (!task || task.type !== 'download' || task.status !== 'failed' || task.archived === true) return false;
-  if (Number(task.retryAt) > 0 || task.sourceAutoRevived === true) return false;
+  if (Number(task.retryAt) > 0 || Number(task.sourceAutoReviveGen) >= SOURCE_REVIVE_GEN) return false;
+  const message = String(task.error || '');
+  // Old builds rejected these hard; the relaxed media checks in 0.1.29 deserve one fresh attempt.
+  if (/^(?:实际画面尺寸与片源不一致|Redirected request failed)/.test(message)) return true;
   const retries = Number(task.sourceRetries) || 0;
   const limit = Number(task.sourceRetryLimit) || 0;
   if (!(limit > 0 && retries >= limit)) return false;
-  const message = String(task.error || '');
   return EXHAUSTED_SOURCE_HINT.test(message) && !EXHAUSTED_SOURCE_PERMANENT.test(message);
 }
 function safeError(error) {
@@ -684,7 +687,7 @@ class Storage {
       if (!rows.length) return [];
       const stamp = new Date().toISOString();
       for (const task of rows) {
-        Object.assign(task, { status: 'queued', progress: 0, receivedBytes: 0, totalBytes: 0, sourceRetries: 0, sourceAutoRevived: true, updatedAt: stamp });
+        Object.assign(task, { status: 'queued', progress: 0, receivedBytes: 0, totalBytes: 0, sourceRetries: 0, sourceAutoRevived: true, sourceAutoReviveGen: SOURCE_REVIVE_GEN, updatedAt: stamp });
         delete task.retryAt; delete task.error; delete task.sourceRetryLimit;
         this.write(task);
       }

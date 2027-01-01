@@ -1,10 +1,10 @@
-# 极空间（ZOS / x86 NAS）部署说明 —— 红果短剧统一版 hongguo-full 0.1.28
+# 极空间（ZOS / x86 NAS）部署说明 —— 红果短剧统一版 hongguo-full 0.1.29
 
 ## 目录约定
 
 | 用途 | NAS 路径（文件管理里看到的位置） | 说明 |
 | --- | --- | --- |
-| 镜像包 | `/nvme17/my/data/docker compose/hongguo-full-0.1.28-linux-amd64.tar.gz` | 与已有的 moviepilot、hongguo-web 镜像包放一起 |
+| 镜像包 | `/nvme17/my/data/docker compose/hongguo-full-0.1.29-linux-amd64.tar.gz` | 与已有的 moviepilot、hongguo-web 镜像包放一起 |
 | 项目文件 | `/nvme17/my/data/appData/hongguo-full/docker-compose.yml` | 极空间「Docker → 项目」以项目名建目录 |
 | 数据 | 项目目录下 `./data`（`/nvme17/my/data/appData/hongguo-full/data`） | tasks.db、settings.json、playback.json、account.key、播放缓存 |
 | 日志 | 项目目录下 `./data/logs/app.log`（`/nvme17/my/data/appData/hongguo-full/data/logs`） | 0.1.1 起持续落盘，单文件 5 MB，保留 `app.log.1`~`app.log.4` |
@@ -13,11 +13,11 @@
 
 ## 部署步骤（极空间客户端 / 网页端）
 
-1. **导入镜像**：Docker → 镜像 → 导入（本地镜像文件）→ 选 `docker compose/hongguo-full-0.1.28-linux-amd64.tar.gz` → 等待解析完成。
-   导入后镜像列表应出现 `hongguo-full`，标签 `0.1.28`（大小约 250 MB）。
+1. **导入镜像**：Docker → 镜像 → 导入（本地镜像文件）→ 选 `docker compose/hongguo-full-0.1.29-linux-amd64.tar.gz` → 等待解析完成。
+   导入后镜像列表应出现 `hongguo-full`，标签 `0.1.29`（大小约 250 MB）。
 2. **新建项目**：Docker → 项目 → 新建 → 项目名 `hongguo-full` → 把 `deploy/zspace/docker-compose.yml` 的全部内容粘进去 → 部署。
    - 若界面支持「选择目录 / 导入 compose 文件」，直接选 `/nvme17/my/data/appData/hongguo-full`。
-   - 若此前已建过 `hongguo-full` 项目：把 compose 里的 `image:` 改成 `hongguo-full:0.1.28`，删掉 `HONGGUO_TOKEN` 那一行（或按注释重新填），重新部署。
+   - 若此前已建过 `hongguo-full` 项目：把 compose 里的 `image:` 改成 `hongguo-full:0.1.29`，删掉 `HONGGUO_TOKEN` 那一行（或按注释重新填），重新部署。
 3. **访问**：`http://<NAS-IP>:3003/`
    - 本机 NAS IP 为 `192.168.31.207`（可在 系统设置 → 网络 查看）。
    - 0.1.1 起默认不启用访问令牌，打开即可使用。**任何能访问 3003 端口的设备都能操作**，仅建议在可信局域网使用；需要门禁时在 compose 里取消 `HONGGUO_TOKEN` 注释并填 32~256 位随机串（`openssl rand -hex 32`），然后重新部署，访问时用 `?token=<该令牌>` 首次进入。
@@ -42,6 +42,16 @@
 | YAML 写法 | 锚点 + 行内列表 | 全部展开、块列表，避免网页粘贴被改写 |
 
 其余安全项保持一致：`read_only` 根文件系统、`/tmp` tmpfs、`cap_drop: [ALL]`、`no-new-privileges`、`init`、`stop_grace_period: 45s`。
+
+## 0.1.29 修复（上游限流期间队列仍持续重试；画面尺寸校验过严）
+
+- 现象：同时下载「绿龙冠冕第 10~16 季」「全民典狱长求生第 1~6 季」等约 1700 集后，从 12-31 22:35 起 App 取源几乎全部返回空响应（`app_race=EMPTY_RESPONSE app=EMPTY_RESPONSE web=PUBLIC_ACCESS_LIMITED`），15 轮重试仍失败（约 1302 条失败、300+ 条排队），并且每 10 分钟继续整批重试；同一时间用另一条网络测试同样的分集却能正常拿到 720p/1080p HEVC 片源，判断为上游对极空间出口 IP 的限流/风控，队列的高频重试让限流一直无法解除。
+- 修复：
+  - **全局取源熔断**：连续 3 个不同分集的所有 App 来源都返回空响应时，整队暂停领取下载任务 2 分钟；冷却结束只放行 1 个探测任务，探测仍为空响应则冷却翻倍（2 → 4 → 8 → 16 → 32 → 60 分钟上限），任一集成功下载即解除冷却并恢复正常并发。
+  - **自动恢复**：升级启动时再恢复一次此前耗尽重试的失败任务（`sourceAutoReviveGen=2`，含旧版因尺寸/重定向直接失败的）；按当前任务快照可恢复 1205 条，其余 97 条是仍在等待重试的同批任务。
+  - **画面尺寸校验**：不再要求与片源标称宽高完全相等；宽高比例差 ≤ 8% 时按实际尺寸继续并记录告警（如标称 1080p 实为 1282x720），只有比例明显不同才判失败，解决每季前几集报「实际画面尺寸与片源不一致」。
+  - **重定向 CDN 报错**：带上目标域名 `片源不属于允许的官方 HTTPS CDN（host）`，便于排查。
+- 新增熔断回归测试（并发失败 → 冷却 → 单探测失败翻倍 → 探测成功解除并补齐队列）；`npm test` 55 项通过。
 
 ## 0.1.28 修复（上游取源抖动时提示笼统、重试窗口过短导致整批分集失败）
 

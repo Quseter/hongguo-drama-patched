@@ -964,3 +964,67 @@ test('queue: registration HTTP 400 retries, exhausted source failures revive onc
     assert.equal(first.store.get(permanentId).status, 'failed', 'permanent failure stays failed after restart');
     assert.equal(first.store.reviveExhaustedSourceRetries().length, 0, 'a task is revived at most once');
 });
+
+test('queue: repeated all-empty App responses trip the global source breaker, probe once, then recover on success', async t => {
+    const outage = () => Object.assign(new Error('本集取源失败：App 多节点竞速：播放接口返回空响应，原因尚未确认；App：播放接口返回空响应，原因尚未确认；网页：官网公开片源不提供本集，需在官方 App 观看'), {
+        code: 'SOURCE_UNAVAILABLE', sources: [
+            { source: 'app_race', code: 'EMPTY_RESPONSE', message: '播放接口返回空响应，原因尚未确认' },
+            { source: 'app', code: 'EMPTY_RESPONSE', message: '播放接口返回空响应，原因尚未确认' },
+            { source: 'web', code: 'PUBLIC_ACCESS_LIMITED', message: '官网公开片源不提供本集，需在官方 App 观看' },
+        ],
+    });
+    const sixEpisodes = [
+        ...EPISODES.map(e => ({ ...e })),
+        { vid: '1004', vid_index: 4, title: '番外一' }, { vid: '1005', vid_index: 5, title: '番外二' }, { vid: '1006', vid_index: 6, title: '番外三' },
+    ];
+    let attempts = 0;
+    const media = fakeMedia({
+        series: async id => ({ series_id: String(id), series_title: '测试短剧', cover: 'https://example.com/cover.jpg', total: 6, episodes: sixEpisodes.map(ep => ({ ...ep })) }),
+        download: async (task, store, signal, update) => {
+            attempts += 1;
+            await tick(5);
+            if (attempts <= 4) throw outage();
+            fs.writeFileSync(store.output(task), Buffer.from(`fake:${task.vid}`));
+            update(100);
+        },
+    });
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-full-breaker-'));
+    const dataRoot = path.join(root, 'data'), downloadRoot = path.join(root, 'downloads');
+    const store = new Storage(dataRoot, downloadRoot);
+    const library = new Library({ dataRoot, root: downloadRoot });
+    store.library = library;
+    const queue = new Queue({
+        store, library, media, settings: settingsWith({ max_concurrent: 3 }), autoStart: false, pollMs: 0,
+        retryDelays: { rejection: [5000, 5000] },
+        sourceBreaker: { threshold: 2, initialMs: 80, maxMs: 120 },
+        broadcast: () => {}, fileUrl: id => `http://files.test/${id}`,
+    });
+    t.after(async () => { await queue.close(); library.close(); store.close(); fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 }); });
+    await queue.enqueue({ seriesId: '123', seriesTitle: '测试短剧', quality: 'auto', episodes: sixEpisodes });
+    queue.drain();
+    await waitFor(() => attempts === 3 && queue.active.size === 0);
+    assert.ok(queue.sourceCooldownUntil > Date.now(), 'breaker enters cooldown after repeated empty responses');
+    assert.equal(attempts, 3, 'no new task is claimed while cooling down');
+    queue.drain();
+    await tick(20);
+    assert.equal(attempts, 3);
+
+    // After the cooldown only a single probe task runs; another empty answer doubles the cooldown.
+    await tick(110);
+    queue.drain();
+    await waitFor(() => attempts === 4 && queue.active.size === 0);
+    assert.ok(queue.sourceCooldownUntil > Date.now(), 'failed probe backs off again');
+    assert.equal(queue.sourceProbe, false);
+    assert.equal(queue.sourceCooldownMs, 120, 'cooldown doubles and respects the cap');
+    queue.drain();
+    await tick(20);
+    assert.equal(attempts, 4, 'still cooling after the failed probe');
+
+    // The next probe succeeds, the breaker lifts and the remaining queued episode completes too.
+    await tick(150);
+    queue.drain();
+    await waitFor(() => library.count() === 2 && attempts === 6);
+    assert.equal(queue.sourceProbe, false);
+    assert.equal(queue.sourceCooldownMs, 0);
+    assert.equal(queue.sourceStreak, 0);
+});
